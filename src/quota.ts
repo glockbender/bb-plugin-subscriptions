@@ -3,7 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 
 export type Quota = { left: number; resetsAt: string | null };
-export type ReadQuota = (subscription: string) => Promise<Quota | null>;
+export type ReadQuota = (subscription: string) => Promise<Quota[]>;
 
 const limitsSchema = z.object({
   FiveHour: z.number().nullish(),
@@ -12,13 +12,21 @@ const limitsSchema = z.object({
   WeekReset: z.string().nullish(),
 });
 
-export function parseLimits(text: string): Quota | null {
+/** Every limit the vendor reported; the smallest one that is not reset yet decides. */
+export function parseLimits(text: string): Quota[] {
   const limits = limitsSchema.parse(JSON.parse(text));
-  const windows = [
+  return [
     { left: limits.FiveHour, resetsAt: limits.FiveReset ?? null },
     { left: limits.Weekly, resetsAt: limits.WeekReset ?? null },
   ].filter((window): window is Quota => typeof window.left === "number");
-  return windows.sort((a, b) => a.left - b.left)[0] ?? null;
+}
+
+export function lowest(windows: Quota[], now: number): Quota | null {
+  return (
+    windows
+      .filter(({ resetsAt }) => resetsAt === null || !(Date.parse(resetsAt) <= now))
+      .sort((a, b) => a.left - b.left)[0] ?? null
+  );
 }
 
 /** `mothership agent limits` asks the vendor's own client; no token passes through here. */
@@ -60,29 +68,25 @@ export function cachedQuota(
   onError: (message: string) => void,
   now: () => number = Date.now,
 ) {
-  const known = new Map<string, { at: number; quota: Quota | null }>();
+  const known = new Map<string, { at: number; windows: Quota[] }>();
   const running = new Map<string, Promise<Quota | null>>();
   const fresh = (name: string) => {
     const entry = known.get(name);
     return entry !== undefined && now() - entry.at < FRESH_MILLISECONDS ? entry : undefined;
   };
-  const last = (name: string): Quota | null => {
-    const quota = known.get(name)?.quota ?? null;
-    const reset = quota?.resetsAt ? Date.parse(quota.resetsAt) : Number.NaN;
-    return reset <= now() ? null : quota;
-  };
+  const last = (name: string) => lowest(known.get(name)?.windows ?? [], now());
   const start = (name: string) => {
     const current = running.get(name);
     if (current !== undefined) return current;
     const reading = read(name)
       .catch((error: unknown) => {
         onError(error instanceof Error ? error.message : String(error));
-        return last(name);
+        return known.get(name)?.windows ?? [];
       })
-      .then((quota) => {
-        known.set(name, { at: now(), quota });
+      .then((windows) => {
+        known.set(name, { at: now(), windows });
         running.delete(name);
-        return quota;
+        return last(name);
       });
     running.set(name, reading);
     return reading;

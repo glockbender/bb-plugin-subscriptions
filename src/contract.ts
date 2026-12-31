@@ -27,6 +27,8 @@ export const stateSchema = z.object({
   /** The thread has history in the subscription's folder and stays on it. */
   locked: z.boolean(),
   warning: z.array(z.string()),
+  /** The warning belongs to a turn that was refused, not to a message that waits. */
+  refused: z.boolean(),
   /** Why the last turn was given no sign-in; the client itself only says "not logged in". */
   refusal: z.string().nullable(),
 });

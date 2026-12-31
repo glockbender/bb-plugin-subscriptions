@@ -43,18 +43,26 @@ let host: ReturnType<typeof createFakePluginHost>;
 let quota: Record<string, Quota | null>;
 let place: string;
 let threads: Map<string, ReturnType<typeof makeThreadResponse>>;
+let ran: Set<string>;
 
 beforeEach(() => {
   world = makeHome();
   quota = {};
   place = world.at("code/own");
   threads = new Map();
+  ran = new Set();
   writeSettings(FILE);
   host = createFakePluginHost({
     pluginId: "subscriptions",
     sdk: {
       system: { config: async () => ({ primaryHostId: "here" }) as never },
-      threads: { get: async ({ threadId }: { threadId: string }) => threads.get(threadId)! as never },
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => threads.get(threadId)! as never,
+        events: {
+          list: async ({ threadId }: { threadId: string }) =>
+            (ran.has(threadId) ? [{ type: "thread/identity" }] : []) as never,
+        },
+      },
       environments: { get: async () => ({ path: place, additionalPaths: [] }) as never },
       projects: {
         list: async () =>
@@ -65,7 +73,7 @@ beforeEach(() => {
   setup(host.bb, {
     environ: {},
     home: world.root,
-    readQuota: async (name) => quota[name] ?? null,
+    readQuota: async (name) => (quota[name] ? [quota[name]] : []),
   });
 });
 afterEach(async () => {
@@ -169,6 +177,40 @@ describe("choosing", () => {
     thread("fork", { sourceThreadId: "t" });
     expect(await environment("child")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-b") });
     expect(await state("fork")).toMatchObject({ chosen: "second", locked: true });
+    expect(await environment("fork")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-b") });
+  });
+
+  it("keeps a fork with its history when the source is deleted first", async () => {
+    const source = thread("t");
+    await choose("second");
+    await environment("t");
+    await choose("first");
+    await host.harness.behavior.emitThreadEvent("thread.deleted", { thread: source } as never);
+    thread("fork", { sourceThreadId: "t" });
+    expect(await environment("fork")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-b") });
+  });
+
+  it("asks where the history is when a thread, or the source of a fork, ran without the plugin", async () => {
+    await choose("second");
+    thread("old");
+    ran.add("old");
+    thread("fork", { sourceThreadId: "old" });
+    for (const id of ["fork", "old"]) {
+      expect(await dispatch(id)).toMatchObject({ action: "reject", message: /holds its history/ });
+      await expectRefused(id, /holds its history/);
+      expect(await state(id)).toMatchObject({ chosen: null });
+      await choose("first", id);
+      expect((await state(id)).refusal).toBeNull();
+      expect(await environment(id)).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
+    }
+  });
+
+  it("uses the default folder when the subscription names none", async () => {
+    mkdirSync(world.at(".claude"));
+    writeSettings("[subscription plain]\nclient = claude\n");
+    thread("t");
+    await choose("plain");
+    expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: "" });
   });
 
   it("leaves other providers and requests without a thread alone", async () => {
@@ -287,10 +329,28 @@ describe("folder rules", () => {
     expect((await state("t")).warning).toEqual([]);
   });
 
-  it("takes Send now on a warning as an answer, but not a turn that never warned", async () => {
+  it("judges the folders of the thread's own environment", async () => {
+    place = world.at("code/own");
+    host.harness.sdk.stub("environments.get", async () =>
+      ({ path: world.at("code/own"), additionalPaths: [{ path: world.at("work/app") }] }) as never,
+    );
+    thread("t", { environmentId: "e" });
+    await expectRefused("t", /kept away from .*work\/app/);
+  });
+
+  it("does not take a repeated refused turn as an answer", async () => {
     await host.harness.behavior.setSettings({ folderLimit: "soft" });
     await expectRefused("t", /kept away from/);
-    expect((await state("t")).warning).toHaveLength(1);
+    await expectRefused("t", /kept away from/);
+    expect(await state("t")).toMatchObject({ refused: true, warning: [expect.any(String)] });
+    await rpc("ignoreWarning", { threadId: "t" });
+    expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
+  });
+
+  it("takes Send now on a held message as an answer", async () => {
+    await host.harness.behavior.setSettings({ folderLimit: "soft" });
+    await dispatch("t");
+    expect(await state("t")).toMatchObject({ refused: false, warning: [expect.any(String)] });
     expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
     expect((await state("t")).refusal).toBeNull();
     expect(await dispatch("t")).toEqual({ action: "proceed" });

@@ -5,6 +5,8 @@ import { isFile, isFolder, present, sameFolder, upwards } from "./paths.js";
 import { fnmatchcase } from "./python-text.js";
 
 const GIT_MILLISECONDS = 10_000;
+const FILES_AT_ONCE = 64;
+const REPOSITORIES_AT_ONCE = 12;
 const WALK_DEPTH = 3;
 const WALK_FOLDERS = 50_000;
 // With these set, `git -C` reads another repository than the one it is sent into.
@@ -217,6 +219,26 @@ export async function enclosing(place: string): Promise<string[]> {
   return found;
 }
 
+/**
+ * Runs a few at a time and hands the results over in order, so the first refusal
+ * or error is the same one as when they run singly. One by one, a folder with a
+ * hundred repositories takes longer than bb waits.
+ */
+async function* inOrder<In, Out>(
+  items: readonly In[],
+  size: number,
+  work: (item: In) => Promise<Out>,
+): AsyncGenerator<[In, Out]> {
+  for (let start = 0; start < items.length; start += size) {
+    const part = items.slice(start, start + size);
+    const done = await Promise.allSettled(part.map(work));
+    for (const [index, outcome] of done.entries()) {
+      if (outcome.status === "rejected") throw outcome.reason;
+      yield [part[index]!, outcome.value];
+    }
+  }
+}
+
 /** The agent may read everything below its folder. Links are not followed. */
 async function repositoriesBelow(folder: string): Promise<string[]> {
   const found: string[] = [];
@@ -224,9 +246,9 @@ async function repositoriesBelow(folder: string): Promise<string[]> {
   let level = [folder];
   for (let depth = 0; depth < WALK_DEPTH; depth += 1) {
     const deeper: string[] = [];
-    for (const current of level) {
-      // The agent runs as the same user and cannot read it either.
-      const entries = await readdir(current, { withFileTypes: true }).catch(() => []);
+    // The agent runs as the same user and cannot read an unreadable folder either.
+    const list = (folder: string) => readdir(folder, { withFileTypes: true }).catch(() => []);
+    for await (const [current, entries] of inOrder(level, FILES_AT_ONCE, list)) {
       for (const entry of entries) {
         if (entry.name === ".git" || !entry.isDirectory()) continue;
         met += 1;
@@ -239,8 +261,8 @@ async function repositoriesBelow(folder: string): Promise<string[]> {
         );
       }
     }
-    for (const place of deeper) {
-      if (await holdsRepository(place)) found.push(place);
+    for await (const [place, holds] of inOrder(deeper, FILES_AT_ONCE, holdsRepository)) {
+      if (holds) found.push(place);
     }
     level = deeper;
   }
@@ -272,11 +294,12 @@ export async function judgeRemotes(
     })),
   ];
   const findings: RemoteFindings = { refusal: "", cleared: [], bare: [] };
-  const seen = new Set<string>();
-  for (const { what, top } of touched) {
-    if (seen.has(top)) continue;
-    seen.add(top);
-    const verdict = await remoteVerdict(top, entries);
+  const first = touched.filter(
+    ({ top }, index) => touched.findIndex((other) => other.top === top) === index,
+  );
+  for await (const [{ what, top }, verdict] of inOrder(first, REPOSITORIES_AT_ONCE, ({ top }) =>
+    remoteVerdict(top, entries),
+  )) {
     if (verdict.kind === "denied") {
       return { ...findings, refusal: `${what} has ${verdict.why}` };
     }

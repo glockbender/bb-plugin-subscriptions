@@ -19,6 +19,8 @@ type ThreadRecord = {
   /** Warnings the user waved through; they stay so for the life of the thread. */
   ignored: Kind[];
   warning: Issue[];
+  /** The warning came with a refused turn: no message waits, and nobody has seen it yet. */
+  refused: boolean;
 };
 
 export type Dependencies = {
@@ -155,9 +157,20 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     locked: false,
     ignored: [],
     warning: [],
+    refused: false,
   });
 
-  /** The thread's own record, or the one it would get now; null when nobody chose. */
+  async function hasRun(threadId: string): Promise<boolean> {
+    if (threadId === "") return false;
+    const events = await bb.sdk.threads.events.list({
+      threadId,
+      types: ["thread/identity"],
+      limit: 1,
+    });
+    return events.length > 0;
+  }
+
+  /** The thread's own record, or the one it would get now; null when somebody has to choose. */
   async function recordFor(
     thread: ThreadFacts,
     client: Client,
@@ -169,15 +182,18 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     if (thread.sourceThreadId !== null) {
       const source = await kv.get<ThreadRecord>(threadKey(thread.sourceThreadId));
       if (source?.client === client) {
-        return { ...source, locked: true, ignored: [], warning: [] };
+        return { ...source, locked: true, ignored: [], warning: [], refused: false };
       }
     }
+    // The history lies in a folder the plugin does not know, so the project's
+    // choice would be a guess that hides it.
+    if (thread.sourceThreadId !== null || (await hasRun(thread.id))) return null;
     if (thread.parentThreadId !== null) {
       const parent = await kv.get<ThreadRecord>(threadKey(thread.parentThreadId));
       if (parent?.client === client) {
         // The same quota, so one answer is enough; the folder may be another one.
         const ignored = parent.ignored.filter((kind) => kind === "quota");
-        return { ...parent, locked: false, ignored, warning: [] };
+        return { ...parent, locked: false, ignored, warning: [], refused: false };
       }
     }
     const name = await kv.get<string>(choiceKey(thread.projectId, client));
@@ -192,7 +208,8 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
   ): Promise<Subscription> {
     if (record === null) {
       throw new Refusal(
-        `No ${client} subscription is chosen for this project. Choose one below the message box.`,
+        `No ${client} subscription is chosen. Choose one below the message box; ` +
+          "a thread that has run before needs the one that holds its history.",
       );
     }
     const found = all.find((subscription) => subscription.name === record.subscription);
@@ -319,7 +336,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         const now = stillFor(record!, current);
         // The user may have answered while the check ran.
         const open = found.filter(({ kind }) => !now.ignored.includes(kind));
-        return { next: { ...now, warning: open }, result: open };
+        return { next: { ...now, warning: open, refused: false }, result: open };
       });
       await setRefusal(ctx.thread.id, null);
       if (open.length === 0) return { action: "proceed" };
@@ -368,11 +385,13 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
       if (expired()) return { next: null, result: [] };
       const now = stillFor(record!, current);
       // A turn that comes this far with a warning on screen was sent with "Send now".
-      const seen = now.warning.map(({ kind }) => kind);
+      const seen = now.refused ? [] : now.warning.map(({ kind }) => kind);
       const unseen = open.filter(
         ({ kind }) => !seen.includes(kind) && !now.ignored.includes(kind),
       );
-      if (unseen.length > 0) return { next: { ...now, warning: open }, result: unseen };
+      if (unseen.length > 0) {
+        return { next: { ...now, warning: open, refused: true }, result: unseen };
+      }
       const ignored = [...new Set([...now.ignored, ...open.map(({ kind }) => kind)])];
       return { next: { ...now, locked: true, ignored, warning: [] }, result: [] };
     });
@@ -465,7 +484,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
   bb.rpc.register(rpcContract, {
     async state({ threadId, projectId, providerId, details }): Promise<State> {
       const state: State = {
-        fatal: null, subscriptions: [], chosen: null, locked: false, warning: [], refusal: null,
+        fatal: null, subscriptions: [], chosen: null, locked: false, warning: [], refused: false, refusal: null,
       };
       const client = clientOf(providerId);
       if (client === null) return state;
@@ -502,6 +521,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         chosen: record?.subscription ?? null,
         locked: record?.locked ?? false,
         warning: record?.warning.map(({ text }) => text) ?? [],
+        refused: record?.refused ?? false,
         refusal: threadId === null ? null : ((await kv.get<string>(refusalKey(threadId))) ?? null),
       };
     },
@@ -526,6 +546,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         }
         return { next: newRecord(subscription), result: null };
       });
+      await setRefusal(threadId, null);
       bb.experimental_hooks.recheck("message.dispatch");
       return { ok: true as const };
     },
@@ -536,13 +557,16 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         const ignored = [...new Set([...current.ignored, ...current.warning.map(({ kind }) => kind)])];
         return { next: { ...current, ignored, warning: [] }, result: true };
       });
-      if (answered) bb.experimental_hooks.recheck("message.dispatch");
+      if (answered) {
+        await setRefusal(threadId, null);
+        bb.experimental_hooks.recheck("message.dispatch");
+      }
       return { ok: true as const };
     },
   });
 
   bb.events.on("thread.deleted", async ({ thread }) => {
-    await kv.delete(threadKey(thread.id));
+    // The record stays: a fork that has not run yet still needs it.
     await kv.delete(refusalKey(thread.id));
   });
 }

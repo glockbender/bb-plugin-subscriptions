@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { BookError, loadBook } from "../src/book.js";
 import { folderRefusal } from "../src/folders.js";
-import { cachedQuota, parseLimits } from "../src/quota.js";
+import { cachedQuota, lowest, parseLimits } from "../src/quota.js";
 import { makeWorld } from "./world.js";
 
 // These answers are written down, so they hold without a copy of mothership;
@@ -37,10 +37,13 @@ it.each(["client = other", "deni = ~/work", "deny = work", "quota_stop = 120", "
 );
 
 it("takes the smaller of the two limits, and none when both are missing", () => {
-  expect(parseLimits('{"FiveHour":96,"Weekly":8,"WeekReset":"2027-01-06T00:00:00Z"}')).toEqual({
-    left: 8, resetsAt: "2027-01-06T00:00:00Z",
-  });
-  expect(parseLimits('{"FiveHour":null}')).toBeNull();
+  const windows = parseLimits(
+    '{"FiveHour":1,"FiveReset":"2027-01-01T05:00:00Z","Weekly":8,"WeekReset":"2027-01-06T00:00:00Z"}',
+  );
+  expect(lowest(windows, Date.parse("2027-01-01T04:00:00Z"))?.left).toBe(1);
+  // The five-hour limit is back; the weekly one still holds.
+  expect(lowest(windows, Date.parse("2027-01-01T06:00:00Z"))?.left).toBe(8);
+  expect(lowest(parseLimits('{"FiveHour":null}'), 0)).toBeNull();
 });
 
 it("asks once at a time, remembers the answer, and does not wait for a slow one", async () => {
@@ -51,7 +54,7 @@ it("asks once at a time, remembers the answer, and does not wait for a slow one"
     () => {
       calls += 1;
       return new Promise((resolve) => {
-        release = () => resolve({ left: 50, resetsAt: null });
+        release = () => resolve([{ left: 50, resetsAt: null }]);
       });
     },
     () => {},
@@ -74,7 +77,7 @@ it("keeps the last quota when a reading fails, until its reset", async () => {
     async () => {
       const answer = answers.pop();
       if (answer === undefined) throw new Error("offline");
-      return answer;
+      return [answer];
     },
     () => {},
     () => clock,

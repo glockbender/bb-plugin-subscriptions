@@ -12,6 +12,8 @@ never an API key.
 - A thread stays on its subscription once it has run: its history is in that
   subscription's folder. A fork and a child thread take the subscription of the
   thread they come from.
+- A thread that ran before the plugin did, or while it was off, does not start
+  until you choose the subscription that holds its history.
 - Two settings, each "Refuse" or "Warn, and let me continue":
   - **Folder rules** (default: refuse) — `allow`, `deny` and `deny_remote`.
   - **Low quota** (default: warn) — less is left than `quota_stop`.
@@ -64,10 +66,17 @@ npx bb plugin install .
   and would go on with the default sign-in. So for a refused turn the plugin
   answers with a profile folder that cannot exist (`/dev/null/refused`). The
   client then says "Not logged in", and the reason stands above the message box.
+- When the very first message of a thread is refused after "Send now", later ones
+  fail with "No conversation found". Clear the thread's context
+  (`bb thread clear <id>`): there is no history to lose.
 - When the plugin is disabled or fails to load, bb uses the default sign-in.
 - If another plugin sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, bb keeps the value
   of the plugin it loaded first.
-- "Send now" on a held message counts as "Continue anyway".
+- "Send now" on a held message counts as "Continue anyway". So does an edit, a
+  compaction or a cleared goal while a message is held: bb does not tell the
+  plugin which of them it was.
+- An edit or a compaction waits at most 1.5 seconds for the quota. Right after bb
+  starts it can go through before a low quota is known.
 - A thread cannot move to another subscription after its first turn.
 
 ## Development

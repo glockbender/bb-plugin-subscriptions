@@ -5,7 +5,7 @@ import { afterEach, expect, it } from "vitest";
 import type { State } from "../src/contract";
 
 const STATE: State = {
-  fatal: null, chosen: "first", locked: false, warning: [], refusal: null,
+  fatal: null, chosen: "first", locked: false, warning: [], refused: false, refusal: null,
   subscriptions: [
     { name: "first", purpose: "trial", left: 40, resetsAt: null, problems: [], selectable: true },
     { name: "second", purpose: "", left: null, resetsAt: null, problems: ["kept away"], selectable: false },
@@ -56,6 +56,13 @@ it("opens the warning by itself and sends the answer", async () => {
   const { slot, calls } = await render("banners", { ...STATE, warning: ["4% left"] });
   fireEvent.click(await slot.findByText("Continue anyway"));
   await waitFor(() => expect(calls).toEqual([["ignoreWarning", { threadId: "t" }]]));
+});
+
+it("does not say that a refused message is waiting", async () => {
+  const { slot } = await render("banners", { ...STATE, warning: ["4% left"], refused: true });
+  await slot.findByText("The message was not sent");
+  await slot.findByText(/then send it again/);
+  expect(slot.queryByText(/is waiting/)).toBeNull();
 });
 
 it("says why a turn was given no sign-in", async () => {

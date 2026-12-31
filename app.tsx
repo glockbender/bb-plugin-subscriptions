@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   definePluginApp, useComposer, useRealtime, useRpc,
 } from "@get-bb/plugin-sdk/app";
@@ -25,7 +25,7 @@ function useTarget(): Target | null {
 }
 
 function useSubscriptionState(
-  target: Target | null,
+  target: Target,
   details: boolean,
   initial: State | null = null,
 ) {
@@ -34,14 +34,10 @@ function useSubscriptionState(
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const latest = useRef(0);
-  const { threadId = null, projectId = null, providerId = null } = target ?? {};
+  const { threadId, projectId, providerId } = target;
   const load = useCallback(async () => {
     // An answer for another project or thread may arrive after a newer one.
     const call = ++latest.current;
-    if (providerId === null) {
-      setState(null);
-      return;
-    }
     try {
       const next = await rpc.call("state", { threadId, projectId, providerId, details });
       if (call !== latest.current) return;
@@ -91,15 +87,21 @@ function SubscriptionDialog({
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{warning.length > 0 ? "The message is waiting" : "Subscription"}</DialogTitle>
+          <DialogTitle>{warning.length === 0
+              ? "Subscription"
+              : state?.refused
+                ? "The message was not sent"
+                : "The message is waiting"}</DialogTitle>
           <DialogDescription>
             {warning.length > 0
-              ? `${warning.join(". ")}.`
+              ? `${warning.join(". ")}.${state?.refused ? " Continue, then send it again." : ""}`
               : state?.locked
                 ? "This thread has history on its subscription and stays on it."
                 : threadId === null
                   ? "New threads of this project start on the subscription you choose."
-                  : "Nothing has run in this thread yet, so you can still change it."}
+                  : state?.chosen
+                    ? "Nothing has run on it in this thread yet, so you can still change it."
+                    : "The plugin does not know this thread. If it has run before, choose the subscription that holds its history."}
           </DialogDescription>
         </DialogHeader>
         {error !== null && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -141,7 +143,9 @@ function SubscriptionDialog({
         </ul>
         {warning.length > 0 && threadId !== null && (
           <DialogFooter>
-            <Button variant="outline" onClick={onClose}>Keep waiting</Button>
+            <Button variant="outline" onClick={onClose}>
+              {state?.refused ? "Close" : "Keep waiting"}
+            </Button>
             <Button onClick={() => void act(() => rpc.call("ignoreWarning", { threadId }))}>
               Continue anyway
             </Button>
@@ -152,11 +156,16 @@ function SubscriptionDialog({
   );
 }
 
-function SubscriptionPicker() {
-  const target = useTarget();
+/** One instance per thread or project, so that no answer meant for another one is on screen. */
+const perTarget = (Control: (props: { target: Target }) => ReactNode) =>
+  function ForTarget() {
+    const target = useTarget();
+    return target && <Control key={Object.values(target).join(" ")} target={target} />;
+  };
+
+function SubscriptionPicker({ target }: { target: Target }) {
   const { state, error } = useSubscriptionState(target, false);
   const [open, setOpen] = useState(false);
-  if (target === null) return null;
   const left = state?.subscriptions.find(({ name }) => name === state.chosen)?.left;
   const label =
     state?.fatal || error
@@ -181,13 +190,12 @@ function SubscriptionPicker() {
 }
 
 /** Opens by itself once for each warning; the row stays for later. */
-function WarningBanner() {
-  const target = useTarget();
+function WarningBanner({ target }: { target: Target }) {
   const { state } = useSubscriptionState(target, false);
   const [open, setOpen] = useState(false);
   const text = state?.warning.join(". ") ?? "";
   useEffect(() => setOpen(text !== ""), [text]);
-  if (target === null || target.threadId === null) return null;
+  if (target.threadId === null) return null;
   if (text === "") {
     return state?.refusal ? (
       <p role="alert" className="px-3 py-2 text-sm text-destructive">Not started: {state.refusal}</p>
@@ -195,7 +203,7 @@ function WarningBanner() {
   }
   return (
     <div className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
-      <span>{text}.</span>
+      <span>{state?.refused && "Not started: "}{text}.</span>
       <Button variant="outline" size="sm" onClick={() => setOpen(true)}>Decide</Button>
       {open && <SubscriptionDialog target={target} initial={state} onClose={() => setOpen(false)} />}
     </div>
@@ -206,7 +214,7 @@ export default definePluginApp((app) => {
   app.composer.customize({
     id: "subscriptions",
     scopes: ["thread", "new-thread"],
-    actions: [{ id: "picker", component: SubscriptionPicker }],
-    banners: [{ id: "warning", component: WarningBanner }],
+    actions: [{ id: "picker", component: perTarget(SubscriptionPicker) }],
+    banners: [{ id: "warning", component: perTarget(WarningBanner) }],
   });
 });
