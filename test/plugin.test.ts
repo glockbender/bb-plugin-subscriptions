@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -44,6 +46,9 @@ let quota: Record<string, Quota | null>;
 let place: string;
 let threads: Map<string, ReturnType<typeof makeThreadResponse>>;
 let ran: Set<string>;
+let tasks: unknown[];
+
+const SESSION = "6ab549f3-9396-463b-903a-dc01c77cba5b";
 
 beforeEach(() => {
   world = makeHome();
@@ -51,6 +56,7 @@ beforeEach(() => {
   place = world.at("code/own");
   threads = new Map();
   ran = new Set();
+  tasks = [];
   writeSettings(FILE);
   host = createFakePluginHost({
     pluginId: "subscriptions",
@@ -60,8 +66,11 @@ beforeEach(() => {
         get: async ({ threadId }: { threadId: string }) => threads.get(threadId)! as never,
         events: {
           list: async ({ threadId }: { threadId: string }) =>
-            (ran.has(threadId) ? [{ type: "thread/identity" }] : []) as never,
+            (ran.has(threadId)
+              ? [{ type: "thread/identity", data: { providerThreadId: SESSION } }]
+              : []) as never,
         },
+        experimental_backgroundTasks: { list: async () => ({ backgroundTasks: tasks }) as never },
       },
       environments: { get: async () => ({ path: place, additionalPaths: [] }) as never },
       projects: {
@@ -439,5 +448,78 @@ describe("what cannot be trusted stops the thread, also with soft limits", () =>
     });
     expect(await dispatch("t")).toMatchObject({ action: "reject", message: /plugin failed/ });
     await stops(/plugin failed/);
+  });
+});
+
+describe("moving a thread that has history", () => {
+  const history = (profile: string) => world.at(`${profile}/projects/-code-own/${SESSION}.jsonl`);
+  const move = (name: string, threadId = "t") => rpc("move", { threadId, name });
+
+  beforeEach(async () => {
+    thread("t", { status: "idle" });
+    await choose("first");
+    await environment("t");
+    ran.add("t");
+    mkdirSync(path.dirname(history(".claude-a")), { recursive: true });
+    writeFileSync(history(".claude-a"), "one\n");
+  });
+
+  it("continues from a copy, and lets Claude Code open it, for the thread and its forks", async () => {
+    expect(await environment("t")).not.toHaveProperty("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG");
+    expect(await state("t")).toMatchObject({ chosen: "first", movable: true });
+    await move("second");
+    expect(readFileSync(history(".claude-b"), "utf8")).toBe("one\n");
+    expect(existsSync(history(".claude-a"))).toBe(true);
+    expect(await state("t")).toMatchObject({ chosen: "second", locked: true });
+    thread("fork", { sourceThreadId: "t" });
+    expect(await state("fork")).toMatchObject({ locked: true, movable: false });
+    thread("child", { parentThreadId: "t" });
+    for (const id of ["t", "fork"]) {
+      expect(await environment(id)).toMatchObject({
+        CLAUDE_CONFIG_DIR: world.at(".claude-b"), CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: "1",
+      });
+    }
+    expect(await environment("child")).not.toHaveProperty("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG");
+  });
+
+  it("does not carry an answered warning over to the new subscription", async () => {
+    quota.first = quota.second = { left: 3, resetsAt: null };
+    await dispatch("t");
+    await rpc("ignoreWarning", { threadId: "t" });
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+    await move("second");
+    expect(await dispatch("t")).toMatchObject({ action: "wait" });
+  });
+
+  it.each([
+    ["the thread works", () => void thread("t", { status: "active" }), /Move it when it is idle/],
+    ["background tasks run", () => void tasks.push({}), /background tasks/],
+    ["the history is gone", () => rmSync(history(".claude-a")), /history of this thread is not in/],
+    ["it never ran", () => void ran.clear(), /no history of its own/],
+  ])("stays where it was when %s", async (_name, arrange, reason) => {
+    arrange();
+    await expect(move("second")).rejects.toThrow(reason);
+    expect(existsSync(history(".claude-b"))).toBe(false);
+    expect(await state("t")).toMatchObject({ chosen: "first", locked: true });
+    expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
+  });
+
+  it("holds to the hard limits of the new subscription", async () => {
+    thread("b", { status: "idle" });
+    await choose("second", "b");
+    place = world.at("work/app");
+    await environment("b");
+    ran.add("b");
+    await expect(move("first", "b")).rejects.toThrow(/kept away from/);
+    expect(await state("b")).toMatchObject({ chosen: "second" });
+  });
+
+  it("refuses a thread without history, the same subscription, and Codex", async () => {
+    await expect(move("first")).rejects.toThrow(/already runs on first/);
+    await expect(move("third")).rejects.toThrow(/no subscription third/);
+    thread("new", { status: "idle" });
+    await expect(move("second", "new")).rejects.toThrow(/Just choose/);
+    thread("x", { providerId: "codex", status: "idle" });
+    await expect(move("second", "x")).rejects.toThrow(/Only a Claude thread/);
   });
 });

@@ -83,6 +83,50 @@ function SubscriptionDialog({
   };
   const warning = state?.warning ?? [];
   const { threadId } = target;
+  /** The subscription the user picked for a thread with history, not confirmed yet. */
+  const [moveTo, setMoveTo] = useState<string | null>(null);
+  const [moving, setMoving] = useState(false);
+  if (moveTo !== null && threadId !== null) {
+    const goal = state?.subscriptions.find(({ name }) => name === moveTo);
+    const move = async () => {
+      setMoving(true);
+      await act(() => rpc.call("move", { threadId, name: moveTo }));
+      setMoving(false);
+    };
+    return (
+      <Dialog open onOpenChange={(open) => !open && onClose()}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Move this thread to {moveTo}?</DialogTitle>
+            <DialogDescription>
+              The whole conversation, with everything the agent read, goes to the account of{" "}
+              {moveTo} and falls under its terms. A copy stays with {state?.chosen}.
+            </DialogDescription>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            The first message there reads the whole history again. Quota of {moveTo}:{" "}
+            {quotaText(goal?.left ?? null, goal?.resetsAt ?? null)}.
+          </p>
+          {error !== null && <p role="alert" className="text-sm text-destructive">{error}</p>}
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={moving}
+              onClick={() => {
+                setError(null);
+                setMoveTo(null);
+              }}
+            >
+              Back
+            </Button>
+            <Button disabled={moving} onClick={() => void move()}>
+              {moving ? "Moving…" : "Move the thread"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
+  }
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent>
@@ -94,9 +138,13 @@ function SubscriptionDialog({
                 : "The message is waiting"}</DialogTitle>
           <DialogDescription>
             {warning.length > 0
-              ? `${warning.join(". ")}.${state?.refused ? " Continue, then send it again." : ""}`
+              ? `${warning.join(". ")}.${state?.refused ? " Continue, then send it again." : ""}${
+                  state?.movable ? " Or choose another subscription to move the thread there." : ""
+                }`
               : state?.locked
-                ? "This thread has history on its subscription and stays on it."
+                ? state.movable
+                  ? "This thread has history on its subscription. Choose another one to move it there."
+                  : "This thread has history on its subscription and stays on it."
                 : threadId === null
                   ? "New threads of this project start on the subscription you choose."
                   : state?.chosen
@@ -117,12 +165,16 @@ function SubscriptionDialog({
                 <button
                   type="button"
                   aria-pressed={chosen}
-                  disabled={state?.locked || !subscription.selectable}
+                  disabled={
+                    !subscription.selectable || (state?.locked && (chosen || !state.movable))
+                  }
                   className={`w-full rounded-md border p-3 text-left text-sm disabled:opacity-60 ${
                     chosen ? "border-foreground" : "border-border"
                   }`}
                   onClick={() =>
-                    void act(() => rpc.call("choose", { ...target, name: subscription.name }))
+                    state?.locked
+                      ? setMoveTo(subscription.name)
+                      : void act(() => rpc.call("choose", { ...target, name: subscription.name }))
                   }
                 >
                   <span className="font-medium text-foreground">{subscription.name}</span>

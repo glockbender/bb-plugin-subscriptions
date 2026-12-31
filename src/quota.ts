@@ -57,6 +57,8 @@ export function quotaFromMothership(home: string): ReadQuota {
 }
 
 const FRESH_MILLISECONDS = 2 * 60_000;
+/** Soon again after a failure: until then a low quota would hold nobody. */
+const RETRY_MILLISECONDS = 10_000;
 
 /**
  * Asks again after two minutes. Until the new answer is there, or when it fails,
@@ -68,23 +70,24 @@ export function cachedQuota(
   onError: (message: string) => void,
   now: () => number = Date.now,
 ) {
-  const known = new Map<string, { at: number; windows: Quota[] }>();
+  const known = new Map<string, { until: number; windows: Quota[] }>();
   const running = new Map<string, Promise<Quota | null>>();
   const fresh = (name: string) => {
     const entry = known.get(name);
-    return entry !== undefined && now() - entry.at < FRESH_MILLISECONDS ? entry : undefined;
+    return entry !== undefined && now() < entry.until ? entry : undefined;
   };
   const last = (name: string) => lowest(known.get(name)?.windows ?? [], now());
   const start = (name: string) => {
     const current = running.get(name);
     if (current !== undefined) return current;
     const reading = read(name)
+      .then((windows) => ({ until: now() + FRESH_MILLISECONDS, windows }))
       .catch((error: unknown) => {
         onError(error instanceof Error ? error.message : String(error));
-        return known.get(name)?.windows ?? [];
+        return { until: now() + RETRY_MILLISECONDS, windows: known.get(name)?.windows ?? [] };
       })
-      .then((windows) => {
-        known.set(name, { at: now(), windows });
+      .then((entry) => {
+        known.set(name, entry);
         running.delete(name);
         return last(name);
       });

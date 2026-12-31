@@ -5,7 +5,7 @@ import { afterEach, expect, it } from "vitest";
 import type { State } from "../src/contract";
 
 const STATE: State = {
-  fatal: null, chosen: "first", locked: false, warning: [], refused: false, refusal: null,
+  fatal: null, chosen: "first", locked: false, movable: false, warning: [], refused: false, refusal: null,
   subscriptions: [
     { name: "first", purpose: "trial", left: 40, resetsAt: null, problems: [], selectable: true },
     { name: "second", purpose: "", left: null, resetsAt: null, problems: ["kept away"], selectable: false },
@@ -24,6 +24,7 @@ async function render(region: "actions" | "banners", state: State, threadId: str
     rpc: {
       state: () => state,
       choose: answer("choose", { ok: true }),
+      move: answer("move", { ok: true }),
       ignoreWarning: answer("ignoreWarning", { ok: true }),
     },
     context: { projectId: "p", threadId },
@@ -50,6 +51,20 @@ it("lets nobody change a thread that already ran", async () => {
   const { slot } = await render("actions", { ...STATE, locked: true });
   fireEvent.click(await slot.findByText(/first · 40%/));
   expect((await slot.findByText("third")).closest("button")!.disabled).toBe(true);
+});
+
+it("moves a thread only after a second, explicit yes", async () => {
+  const { slot, calls } = await render("actions", { ...STATE, locked: true, movable: true });
+  fireEvent.click(await slot.findByText(/first · 40%/));
+  const third = (await slot.findByText("third")).closest("button")!;
+  expect(slot.getByText("first").closest("button")!.disabled).toBe(true);
+  fireEvent.click(third);
+  await slot.findByText("Move this thread to third?");
+  await slot.findByText(/whole conversation.*account of third.*copy stays with first/);
+  await slot.findByText(/9% left/);
+  expect(calls).toEqual([]);
+  fireEvent.click(slot.getByText("Move the thread"));
+  await waitFor(() => expect(calls).toEqual([["move", { threadId: "t", name: "third" }]]));
 });
 
 it("opens the warning by itself and sends the answer", async () => {

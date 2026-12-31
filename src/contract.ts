@@ -26,6 +26,8 @@ export const stateSchema = z.object({
   chosen: z.string().nullable(),
   /** The thread has history in the subscription's folder and stays on it. */
   locked: z.boolean(),
+  /** A copy of the history can go on with another subscription. Claude only. */
+  movable: z.boolean(),
   warning: z.array(z.string()),
   /** The warning belongs to a turn that was refused, not to a message that waits. */
   refused: z.boolean(),
@@ -42,6 +44,10 @@ export const rpcContract = defineRpcContract({
   },
   choose: {
     input: z.object({ ...target, name: z.string() }).strict(),
+    output: z.object({ ok: z.literal(true) }),
+  },
+  move: {
+    input: z.object({ threadId: z.string(), name: z.string() }).strict(),
     output: z.object({ ok: z.literal(true) }),
   },
   ignoreWarning: {

@@ -12,6 +12,7 @@ never an API key.
 - A thread stays on its subscription once it has run: its history is in that
   subscription's folder. A fork and a child thread take the subscription of the
   thread they come from.
+- A Claude thread can [move](#moving-a-thread) to another Claude subscription.
 - A thread that ran before the plugin did, or while it was off, does not start
   until you choose the subscription that holds its history.
 - Two settings, each "Refuse" or "Warn, and let me continue":
@@ -24,6 +25,30 @@ never an API key.
 A thread never starts, whatever the settings, when the subscriptions file is
 missing or broken, when no subscription is chosen, when the profile folder is
 missing or has changed, or when the thread runs on another machine.
+
+## Moving a thread
+
+Open the control beside the message box, choose another subscription and confirm.
+The plugin copies the thread's Claude Code session, with its subagents and stored
+tool results, to the profile folder of the other subscription. The next message
+runs there, in the same thread.
+
+- The whole conversation goes to another account and falls under its terms. So
+  the plugin never moves a thread by itself, however low the quota is.
+- The folder rules and the quota of the new subscription apply as for a new thread.
+- The first message after a move reads the whole history again, mostly outside
+  the prompt cache, and that counts against the new quota.
+- Hidden reasoning of earlier turns does not carry over; messages and tool
+  results do.
+- The original stays in the old folder. Moving back brings the newer history
+  along; a copy there that holds anything more is kept as
+  `<session>.jsonl.before-move-<time>`.
+- The thread has to be idle, without background tasks.
+- For a moved thread the plugin sets `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`.
+  Without it Claude Code refuses a session that began on another account.
+
+Codex threads stay where they are: whether Codex can continue a session of
+another account is not tested.
 
 ## Subscriptions file
 
@@ -77,7 +102,6 @@ npx bb plugin install .
   plugin which of them it was.
 - An edit or a compaction waits at most 1.5 seconds for the quota. Right after bb
   starts it can go through before a low quota is known.
-- A thread cannot move to another subscription after its first turn.
 
 ## Development
 

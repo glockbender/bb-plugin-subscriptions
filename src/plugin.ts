@@ -4,6 +4,7 @@ import {
 } from "./book.js";
 import { CHANGED, clientOf, rpcContract, type State } from "./contract.js";
 import { folderRefusal, hasFolderRules } from "./folders.js";
+import { copyHistory, HistoryError } from "./history.js";
 import { absence, sameFolder } from "./paths.js";
 import { cachedQuota, type ReadQuota } from "./quota.js";
 
@@ -16,6 +17,8 @@ type ThreadRecord = {
   folder: string;
   /** Set once an agent may have written history there. */
   locked: boolean;
+  /** The history began on another account, and the user agreed to continue it here. */
+  moved: boolean;
   /** Warnings the user waved through; they stay so for the life of the thread. */
   ignored: Kind[];
   warning: Issue[];
@@ -155,6 +158,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     client: subscription.client,
     folder: folderOf(subscription, home),
     locked: false,
+    moved: false,
     ignored: [],
     warning: [],
     refused: false,
@@ -193,7 +197,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
       if (parent?.client === client) {
         // The same quota, so one answer is enough; the folder may be another one.
         const ignored = parent.ignored.filter((kind) => kind === "quota");
-        return { ...parent, locked: false, ignored, warning: [], refused: false };
+        return { ...parent, locked: false, moved: false, ignored, warning: [], refused: false };
       }
     }
     const name = await kv.get<string>(choiceKey(thread.projectId, client));
@@ -311,10 +315,10 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     return open;
   }
 
-  const describe = (error: unknown) => {
-    if (error instanceof Refusal) return error.message;
+  const describe = (error: unknown, outcome = "so the message was not sent") => {
+    if (error instanceof Refusal || error instanceof HistoryError) return error.message;
     bb.log.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
-    return "The Subscriptions plugin failed, so the message was not sent. See its log.";
+    return `The Subscriptions plugin failed, ${outcome}. See its log.`;
   };
 
   bb.experimental_hooks.on("message.dispatch", async (ctx) => {
@@ -359,7 +363,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     client: Client,
     ctx: { threadId: string; hostId: string },
     expired: () => boolean,
-  ): Promise<Subscription> {
+  ): Promise<{ subscription: Subscription; moved: boolean }> {
     const all = await book(client);
     const thread = await bb.sdk.threads.get({ threadId: ctx.threadId });
     const record = await recordFor(thread, client, all);
@@ -396,9 +400,10 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
       return { next: { ...now, locked: true, ignored, warning: [] }, result: [] };
     });
     if (unseen.length > 0) throw new Refusal(`${unseen.map(({ text }) => text).join("; ")}.`);
-    if (expired()) return subscription;
+    const admitted = { subscription, moved: record!.moved === true };
+    if (expired()) return admitted;
     await setRefusal(thread.id, null);
-    return subscription;
+    return admitted;
   }
 
   async function admitInTime(client: Client, ctx: { threadId: string; hostId: string }) {
@@ -425,10 +430,12 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     if (ctx.threadId === null) return [];
     let folder: string;
     let reason: string;
+    let moved = false;
     try {
-      const subscription = await admitInTime(client, { ...ctx, threadId: ctx.threadId });
+      const { subscription, moved: agreed } = await admitInTime(client, { ...ctx, threadId: ctx.threadId });
       // Empty is the default folder. Naming ~/.claude is another sign-in for Claude Code.
       folder = subscription.profile;
+      moved = agreed;
       reason = `The thread runs on the subscription ${subscription.name}`;
     } catch (error) {
       folder = NO_SIGN_IN;
@@ -456,6 +463,15 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         ? ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
         : ["CODEX_API_KEY"]
       ).map(blank),
+      ...(moved
+        ? [{
+            // Without it Claude Code refuses to continue a session of another account.
+            name: "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG",
+            value: "1",
+            reason: "The user moved this thread here from another subscription",
+            recordValue: true,
+          }]
+        : []),
     ];
   }
 
@@ -481,10 +497,76 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     return { thread, environment };
   }
 
+  async function requireIdle(threadId: string): Promise<void> {
+    const { status } = await bb.sdk.threads.get({ threadId });
+    if (status !== "idle" && status !== "error") {
+      throw new Refusal("The thread is working. Move it when it is idle.");
+    }
+    // They write to the history when they end.
+    const running = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });
+    if (running.backgroundTasks.length > 0) {
+      throw new Refusal("The thread has background tasks. Move it when they have ended.");
+    }
+  }
+
+  /**
+   * Continues a thread on another Claude subscription, from a copy of its history.
+   * Only ever on the user's word: the whole conversation goes to another account.
+   */
+  async function move(threadId: string, name: string): Promise<void> {
+    const { thread, environment } = await threadFacts(threadId, null);
+    if (!("providerId" in thread) || clientOf(thread.providerId) !== "claude") {
+      throw new Refusal("Only a Claude thread can move to another subscription.");
+    }
+    const all = await book("claude");
+    const record = await recordFor(thread, "claude", all);
+    const source = await subscriptionOf(record, "claude", all);
+    if (!record!.locked) throw new Refusal("Nothing has run in this thread yet. Just choose.");
+    if (name === source.name) throw new Refusal(`The thread already runs on ${name}.`);
+    const target = all.find((subscription) => subscription.name === name);
+    if (target === undefined) throw new Refusal(`There is no subscription ${name}.`);
+    const next = { ...newRecord(target), locked: true, moved: true };
+    await subscriptionOf(next, "claude", all);
+
+    const primary = await primaryHost();
+    if (environment !== null) requireThisMachine(environment.hostId, primary);
+    const places = await placesOf(environment, thread.projectId, primary);
+    if (places.length === 0 && hasFolderRules(target)) {
+      throw new Refusal(`${name} has folder rules, and the thread's folder is not known.`);
+    }
+    // Hard limits stop the move here. A soft one asks at the next message, as always.
+    await unanswered(threadId, next, await issuesOf(target, places, DETAILS_WAIT_MILLISECONDS));
+
+    const [identity] = await bb.sdk.threads.events.list({
+      threadId,
+      types: ["thread/identity"],
+      order: "desc",
+      limit: 1,
+    });
+    if (identity?.type !== "thread/identity") {
+      throw new Refusal("This thread has no history of its own yet. Send a message first.");
+    }
+    const session = identity.data.providerThreadId;
+    // Inside the thread's turn: the second check of a new message waits for it, and
+    // then sees another subscription and refuses.
+    await change(threadId, async (current) => {
+      if (stillFor(record!, current).folder !== record!.folder) {
+        throw new Refusal("The subscription changed meanwhile. Try again.");
+      }
+      await requireIdle(threadId);
+      await copyHistory(record!.folder, next.folder, session);
+      // What a turn that began meanwhile writes would be missing in the copy.
+      await requireIdle(threadId);
+      return { next, result: null };
+    });
+    await setRefusal(threadId, null);
+    bb.experimental_hooks.recheck("message.dispatch");
+  }
+
   bb.rpc.register(rpcContract, {
     async state({ threadId, projectId, providerId, details }): Promise<State> {
       const state: State = {
-        fatal: null, subscriptions: [], chosen: null, locked: false, warning: [], refused: false, refusal: null,
+        fatal: null, subscriptions: [], chosen: null, locked: false, movable: false, warning: [], refused: false, refusal: null,
       };
       const client = clientOf(providerId);
       if (client === null) return state;
@@ -520,6 +602,8 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         subscriptions,
         chosen: record?.subscription ?? null,
         locked: record?.locked ?? false,
+        // A fork that has not run has no history of its own yet, only its source's.
+        movable: client === "claude" && record?.locked === true && (await hasRun(thread.id)),
         warning: record?.warning.map(({ text }) => text) ?? [],
         refused: record?.refused ?? false,
         refusal: threadId === null ? null : ((await kv.get<string>(refusalKey(threadId))) ?? null),
@@ -541,13 +625,23 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
       await change(threadId, async () => {
         if ((await recordFor(thread, client, all))?.locked) {
           throw new Error(
-            "This thread already has history on its subscription. Start a new thread to use another one.",
+            "This thread already has history on its subscription. " +
+              (client === "claude" ? "Move it instead." : "Start a new thread to use another one."),
           );
         }
         return { next: newRecord(subscription), result: null };
       });
       await setRefusal(threadId, null);
       bb.experimental_hooks.recheck("message.dispatch");
+      return { ok: true as const };
+    },
+
+    async move({ threadId, name }) {
+      try {
+        await move(threadId, name);
+      } catch (error) {
+        throw new Error(describe(error, "so the thread stays where it was"));
+      }
       return { ok: true as const };
     },
 

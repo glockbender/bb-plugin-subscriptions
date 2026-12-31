@@ -89,3 +89,20 @@ it("keeps the last quota when a reading fails, until its reset", async () => {
   expect(await quotas.get("one", 100)).toBeNull();
   expect(quotas.peek("one")).toBeNull();
 });
+
+it("asks for the quota again soon after a failure", async () => {
+  let now = 0;
+  let fails = true;
+  const quotas = cachedQuota(
+    async () => {
+      if (fails) throw new Error("no answer");
+      return [{ left: 3, resetsAt: null }];
+    },
+    () => undefined,
+    () => now,
+  );
+  expect(await quotas.get("a", 1000)).toBeNull();
+  fails = false;
+  now = 11_000;
+  expect((await quotas.get("a", 1000))?.left).toBe(3);
+});
