@@ -1,0 +1,59 @@
+{
+  "name": "bb-plugin-subscriptions",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Choose which Claude or Codex subscription a bb thread runs on",
+  "license": "MIT",
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.343"
+  },
+  "bb": {
+    "name": "Subscriptions",
+    "description": "Choose which Claude or Codex subscription a thread runs on",
+    "branding": {
+      "icon": "Zap"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": []
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build"
+  },
+  "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.343",
+    "@radix-ui/react-slot": "^1.5.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/better-sqlite3": "9.6.0",
+    "@types/node": "22.20.8",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "bb-app": "0.52.1",
+    "better-sqlite3": "13.2.0",
+    "cron-parser": "5.12.1",
+    "hono": "4.13.28",
+    "jsdom": "29.1.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.6",
+    "vitest": "5.1.2",
+    "@radix-ui/react-dialog": "^1.3.2",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "tailwind-merge": "^3.7.3",
+    "vaul": "^1.1.2",
+    "sonner": "^2.0.8"
+  },
+  "keywords": [
+    "bb-plugin"
+  ]
+}

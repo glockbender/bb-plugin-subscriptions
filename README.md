@@ -1,0 +1,81 @@
+# Subscriptions for bb
+
+A [bb](https://github.com/get-bb/bb) plugin that runs each thread on the Claude
+Code or Codex subscription you choose. It uses the sign-ins you already have,
+never an API key.
+
+## What it does
+
+- A control beside the message box shows the subscription and what is left of
+  its quota. New threads of a project start on the one you chose last there,
+  separately for Claude and Codex.
+- A thread stays on its subscription once it has run: its history is in that
+  subscription's folder. A fork and a child thread take the subscription of the
+  thread they come from.
+- Two settings, each "Refuse" or "Warn, and let me continue":
+  - **Folder rules** (default: refuse) — `allow`, `deny` and `deny_remote`.
+  - **Low quota** (default: warn) — less is left than `quota_stop`.
+- A warning holds the message and opens a dialog. "Continue anyway" counts until
+  the end of that thread. A child thread takes over the answer about quota, but
+  not the one about folders.
+
+A thread never starts, whatever the settings, when the subscriptions file is
+missing or broken, when no subscription is chosen, when the profile folder is
+missing or has changed, or when the thread runs on another machine.
+
+## Subscriptions file
+
+The plugin reads the file of
+[mothership](https://github.com/glockbender/mothership),
+`~/.config/mothership/subscriptions.ini`, and never writes it:
+
+```ini
+[subscription one]
+client = claude
+profile = ~/.claude-one
+purpose = Main work
+deny = ~/private
+quota_threshold = 20
+quota_stop = 5
+
+[subscription two]
+client = codex
+profile = ~/.codex-two
+```
+
+Without `profile` the client's default folder is used. Quotas come from
+`mothership agent limits`. When that command is missing or fails, the quota shows
+as unknown and does not hold a thread.
+
+## Install
+
+Needs bb 0.52 or newer, on macOS or Linux.
+
+```sh
+npm install
+npx bb plugin install .
+```
+
+## Limits to know
+
+- bb 0.52 ignores an error from a plugin when it asks for a thread's environment,
+  and would go on with the default sign-in. So for a refused turn the plugin
+  answers with a profile folder that cannot exist (`/dev/null/refused`). The
+  client then says "Not logged in", and the reason stands above the message box.
+- When the plugin is disabled or fails to load, bb uses the default sign-in.
+- If another plugin sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, bb keeps the value
+  of the plugin it loaded first.
+- "Send now" on a held message counts as "Continue anyway".
+- A thread cannot move to another subscription after its first turn.
+
+## Development
+
+```sh
+npm test
+npm run typecheck
+npm run build
+```
+
+`test/parity.test.ts` compares the file reader and the folder rules with
+mothership's own code. It looks in `~/PersonalProjects/mothership`, or in
+`MOTHERSHIP_SCRIPTS`, and is skipped when neither is there.

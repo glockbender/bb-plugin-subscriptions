@@ -1,0 +1,68 @@
+import { writeFileSync } from "node:fs";
+import { afterAll, beforeAll, expect, it } from "vitest";
+import { BookError, loadBook } from "../src/book.js";
+import { folderRefusal } from "../src/folders.js";
+import { cachedQuota, parseLimits } from "../src/quota.js";
+import { makeWorld } from "./world.js";
+
+// These answers are written down, so they hold without a copy of mothership;
+// parity.test.ts compares many more with the original.
+let world: ReturnType<typeof makeWorld>;
+beforeAll(() => {
+  world = makeWorld();
+});
+afterAll(() => world.dispose());
+
+async function read(rules: string) {
+  const file = world.at("subscriptions.ini");
+  writeFileSync(file, `[subscription one]\nclient = claude\n${rules}\n`);
+  return (await loadBook(file, world.root))![0]!;
+}
+
+it.each([
+  ["no rules", "", "work/app", false],
+  ["a denied folder", "deny = ~/work", "work/app", true],
+  ["a folder beside the denied one", "deny = ~/work", "code/own", false],
+  ["outside every allowed folder", "allow = ~/code", "work/app", true],
+  ["inside an allowed folder", "allow = ~/code", "code/own", false],
+])("%s", async (_name, rules, place, refused) => {
+  expect((await folderRefusal(await read(rules), world.at(place))) !== null).toBe(refused);
+});
+
+it.each(["client = other", "deni = ~/work", "deny = work", "quota_stop = 120", "mcp = none\n  deny = ~/work"])(
+  "refuses a file with %j",
+  async (line) => {
+    await expect(read(line)).rejects.toBeInstanceOf(BookError);
+  },
+);
+
+it("takes the smaller of the two limits, and none when both are missing", () => {
+  expect(parseLimits('{"FiveHour":96,"Weekly":8,"WeekReset":"2027-01-06T00:00:00Z"}')).toEqual({
+    left: 8, resetsAt: "2027-01-06T00:00:00Z",
+  });
+  expect(parseLimits('{"FiveHour":null}')).toBeNull();
+});
+
+it("asks once at a time, remembers the answer, and does not wait for a slow one", async () => {
+  let calls = 0;
+  let clock = 0;
+  let release = () => {};
+  const quotas = cachedQuota(
+    () => {
+      calls += 1;
+      return new Promise((resolve) => {
+        release = () => resolve({ left: 50, resetsAt: null });
+      });
+    },
+    () => {},
+    () => clock,
+  );
+  expect(await Promise.all([quotas.get("one", 10), quotas.get("one", 10)])).toEqual([null, null]);
+  release();
+  expect(await quotas.get("one", 1_000)).toEqual({ left: 50, resetsAt: null });
+  expect(calls).toBe(1);
+  clock = 121_000;
+  expect(quotas.peek("one")).toBeNull();
+  expect(await quotas.get("one", 10)).toBeNull();
+  expect(calls).toBe(2);
+});

@@ -1,0 +1,501 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import {
+  BookError, folderOf, loadBook, settingsFile, type Client, type Subscription,
+} from "./book.js";
+import { CHANGED, clientOf, rpcContract, type State } from "./contract.js";
+import { folderRefusal, hasFolderRules } from "./folders.js";
+import { absence, sameFolder } from "./paths.js";
+import { cachedQuota, type ReadQuota } from "./quota.js";
+
+type Kind = "folder" | "quota";
+type Issue = { kind: Kind; text: string };
+type ThreadRecord = {
+  subscription: string;
+  client: Client;
+  /** Where the thread's history is. A file edited later must not lead it elsewhere. */
+  folder: string;
+  /** Set once an agent may have written history there. */
+  locked: boolean;
+  /** Warnings the user waved through; they stay so for the life of the thread. */
+  ignored: Kind[];
+  warning: Issue[];
+};
+
+export type Dependencies = {
+  environ: NodeJS.ProcessEnv;
+  home: string;
+  readQuota: ReadQuota;
+};
+
+/** A reason to refuse that the user is meant to read. */
+class Refusal extends Error {}
+
+// bb gives the checkpoint ten seconds, and the folder rules need some of them.
+const QUOTA_WAIT_MILLISECONDS = 4_000;
+// bb 0.52 drops an answer that takes five seconds and starts the client on the
+// default sign-in, so the second check answers for itself before that.
+const ENVIRONMENT_DEADLINE_MILLISECONDS = 4_000;
+const ENVIRONMENT_QUOTA_WAIT_MILLISECONDS = 1_500;
+/**
+ * The profile folder of a refused turn. bb 0.52 treats an error from the plugin
+ * as "nothing to add" and would use the default sign-in; in a folder that cannot
+ * exist both clients say that nobody is signed in.
+ */
+export const NO_SIGN_IN = "/dev/null/refused";
+const DETAILS_WAIT_MILLISECONDS = 20_000;
+const REASON_LENGTH = 200;
+
+const threadKey = (id: string) => `thread:${id}`;
+const refusalKey = (id: string) => `refusal:${id}`;
+const choiceKey = (projectId: string | null, client: Client) =>
+  `choice:${projectId ?? "none"}:${client}`;
+
+type ThreadFacts = {
+  id: string;
+  projectId: string;
+  parentThreadId: string | null;
+  sourceThreadId: string | null;
+};
+type Folders = { path: string | null; additionalPaths: { path: string }[] };
+
+export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencies): void {
+  const kv = bb.storage.kv;
+  const quotas = cachedQuota(readQuota, (message) => bb.log.warn(message));
+  const settings = bb.settings.define({
+    folderLimit: {
+      type: "select",
+      label: "Folder rules",
+      description:
+        "What happens when the settings file keeps a subscription away from the project's folder.",
+      options: ["hard", "soft"],
+      experimental_optionLabels: { hard: "Refuse", soft: "Warn, and let me continue" },
+      default: "hard",
+    },
+    quotaLimit: {
+      type: "select",
+      label: "Low quota",
+      description: "What happens when less is left than the subscription's quota_stop.",
+      options: ["hard", "soft"],
+      experimental_optionLabels: { hard: "Refuse", soft: "Warn, and let me continue" },
+      default: "soft",
+    },
+  });
+
+  async function isHard(kind: Kind): Promise<boolean> {
+    const { folderLimit, quotaLimit } = await settings.get();
+    // Anything but an explicit "soft" refuses.
+    return (kind === "folder" ? folderLimit : quotaLimit) !== "soft";
+  }
+
+  async function book(client: Client): Promise<Subscription[]> {
+    const file = settingsFile(environ, home);
+    let found: Subscription[] | null;
+    try {
+      found = await loadBook(file, home);
+    } catch (error) {
+      if (!(error instanceof BookError)) throw error;
+      throw new Refusal(`The subscriptions file cannot be used. ${error.message}`);
+    }
+    if (found === null) throw new Refusal(`There is no subscriptions file at ${file}.`);
+    const own = found.filter((subscription) => subscription.client === client);
+    if (own.length === 0) throw new Refusal(`${file} has no ${client} subscription.`);
+    return own;
+  }
+
+  const save = async (threadId: string, record: ThreadRecord) => {
+    await kv.set(threadKey(threadId), record);
+    bb.realtime.publish(CHANGED, { threadId });
+  };
+
+  async function setRefusal(threadId: string, text: string | null): Promise<void> {
+    const before = (await kv.get<string>(refusalKey(threadId))) ?? null;
+    if (before === text) return;
+    if (text === null) await kv.delete(refusalKey(threadId));
+    else await kv.set(refusalKey(threadId), text);
+    bb.realtime.publish(CHANGED, { threadId });
+  }
+
+  const newRecord = (subscription: Subscription): ThreadRecord => ({
+    subscription: subscription.name,
+    client: subscription.client,
+    folder: folderOf(subscription, home),
+    locked: false,
+    ignored: [],
+    warning: [],
+  });
+
+  /** The thread's own record, or the one it would get now; null when nobody chose. */
+  async function recordFor(
+    thread: ThreadFacts,
+    client: Client,
+    all: Subscription[],
+  ): Promise<ThreadRecord | null> {
+    const own = await kv.get<ThreadRecord>(threadKey(thread.id));
+    if (own !== undefined && own !== null && own.client === client) return own;
+    // A fork continues the history of its source, which lies in that folder.
+    if (thread.sourceThreadId !== null) {
+      const source = await kv.get<ThreadRecord>(threadKey(thread.sourceThreadId));
+      if (source?.client === client) {
+        return { ...source, locked: true, ignored: [], warning: [] };
+      }
+    }
+    if (thread.parentThreadId !== null) {
+      const parent = await kv.get<ThreadRecord>(threadKey(thread.parentThreadId));
+      if (parent?.client === client) {
+        // The same quota, so one answer is enough; the folder may be another one.
+        const ignored = parent.ignored.filter((kind) => kind === "quota");
+        return { ...parent, locked: false, ignored, warning: [] };
+      }
+    }
+    const name = await kv.get<string>(choiceKey(thread.projectId, client));
+    const chosen = all.find((subscription) => subscription.name === name);
+    return chosen === undefined ? null : newRecord(chosen);
+  }
+
+  async function subscriptionOf(
+    record: ThreadRecord | null,
+    client: Client,
+    all: Subscription[],
+  ): Promise<Subscription> {
+    if (record === null) {
+      throw new Refusal(
+        `No ${client} subscription is chosen for this project. Choose one below the message box.`,
+      );
+    }
+    const found = all.find((subscription) => subscription.name === record.subscription);
+    if (found === undefined) {
+      throw new Refusal(
+        `This thread runs on ${record.subscription}, which the subscriptions file no longer has.`,
+      );
+    }
+    const folder = folderOf(found, home);
+    if (!(await sameFolder(folder, record.folder))) {
+      throw new Refusal(
+        `The profile folder of ${found.name} changed after this thread chose it, ` +
+          "and the thread's history is in the old one.",
+      );
+    }
+    const missing = await absence(folder);
+    if (missing) throw new Refusal(`The profile folder of ${found.name} ${missing}.`);
+    return found;
+  }
+
+  async function primaryHost(): Promise<string | null> {
+    return (await bb.sdk.system.config()).primaryHostId;
+  }
+
+  function requireThisMachine(hostId: string, primary: string | null): void {
+    if (hostId === primary) return;
+    throw new Refusal(
+      "Subscriptions are folders on the machine that runs the bb server, and this thread runs on another one.",
+    );
+  }
+
+  /** Every folder the thread works in, or will work in while it has no environment yet. */
+  async function placesOf(
+    environment: Folders | null,
+    projectId: string | null,
+    primary: string | null,
+  ): Promise<string[]> {
+    if (environment !== null && environment.path !== null) {
+      return [environment.path, ...environment.additionalPaths.map(({ path }) => path)];
+    }
+    if (projectId === null) return [];
+    const project = (await bb.sdk.projects.list({ includePersonal: true })).find(
+      ({ id }) => id === projectId,
+    );
+    return (project?.sources ?? [])
+      .filter((source) => source.type === "local_path" && source.hostId === primary)
+      .map((source) => source.path);
+  }
+
+  async function issuesOf(
+    subscription: Subscription,
+    places: string[],
+    waitMilliseconds: number,
+  ): Promise<Issue[]> {
+    const quota = quotas.get(subscription.name, waitMilliseconds);
+    const issues: Issue[] = [];
+    if (hasFolderRules(subscription)) {
+      for (const place of places) {
+        const reason = await folderRefusal(subscription, place);
+        if (reason !== null) {
+          issues.push({
+            kind: "folder",
+            text: `${subscription.name} is kept away from ${place}: ${reason}`,
+          });
+          break;
+        }
+      }
+    }
+    const left = (await quota)?.left;
+    if (left !== undefined && left < subscription.stop) {
+      issues.push({
+        kind: "quota",
+        text: `${subscription.name} has ${left}% of its quota left, below ${subscription.stop}%`,
+      });
+    }
+    return issues;
+  }
+
+  /** Throws for a hard limit; returns what the user has yet to answer. */
+  async function unanswered(
+    threadId: string,
+    record: ThreadRecord,
+    issues: Issue[],
+  ): Promise<Issue[]> {
+    const open: Issue[] = [];
+    for (const issue of issues) {
+      if (await isHard(issue.kind)) {
+        // A warning from before the limit became hard would offer to continue.
+        if (record.warning.length > 0) await save(threadId, { ...record, warning: [] });
+        throw new Refusal(`${issue.text}.`);
+      }
+      if (!record.ignored.includes(issue.kind)) open.push(issue);
+    }
+    return open;
+  }
+
+  const describe = (error: unknown) => {
+    if (error instanceof Refusal) return error.message;
+    bb.log.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+    return "The Subscriptions plugin failed, so the message was not sent. See its log.";
+  };
+
+  bb.experimental_hooks.on("message.dispatch", async (ctx) => {
+    const client = clientOf(ctx.thread.providerId);
+    if (client === null) return { action: "proceed" };
+    try {
+      const all = await book(client);
+      const record = await recordFor(ctx.thread, client, all);
+      const subscription = await subscriptionOf(record, client, all);
+      const primary = await primaryHost();
+      if (ctx.host !== null) requireThisMachine(ctx.host.id, primary);
+      const places = await placesOf(ctx.environment, ctx.project.id, primary);
+      const open = await unanswered(
+        ctx.thread.id,
+        record!,
+        await issuesOf(subscription, places, QUOTA_WAIT_MILLISECONDS),
+      );
+      await save(ctx.thread.id, { ...record!, warning: open });
+      await setRefusal(ctx.thread.id, null);
+      if (open.length === 0) return { action: "proceed" };
+      const reason = open.map(({ text }) => text).join("; ");
+      return {
+        action: "wait",
+        reason:
+          reason.length > REASON_LENGTH ? `${reason.slice(0, REASON_LENGTH - 1)}…` : reason,
+      };
+    } catch (error) {
+      return { action: "reject", message: describe(error) };
+    }
+  });
+
+  /**
+   * The second check. "Send now" on a waiting message, an edited message and a
+   * compaction skip the checkpoint above, and bb asks for the folder in each case.
+   */
+  async function admit(
+    client: Client,
+    ctx: { threadId: string; hostId: string },
+    expired: () => boolean,
+  ): Promise<Subscription> {
+    const all = await book(client);
+    const thread = await bb.sdk.threads.get({ threadId: ctx.threadId });
+    const record = await recordFor(thread, client, all);
+    const subscription = await subscriptionOf(record, client, all);
+    requireThisMachine(ctx.hostId, await primaryHost());
+    const environment =
+      thread.environmentId === null
+        ? null
+        : await bb.sdk.environments.get({ environmentId: thread.environmentId });
+    const places = await placesOf(environment, thread.projectId, ctx.hostId);
+    const open = await unanswered(
+      thread.id,
+      record!,
+      await issuesOf(subscription, places, ENVIRONMENT_QUOTA_WAIT_MILLISECONDS),
+    );
+    // The turn was already refused for time; it must leave no trace of having run.
+    if (expired()) return subscription;
+    // A turn that comes this far with a warning on screen was sent with "Send now".
+    const seen = record!.warning.map(({ kind }) => kind);
+    const unseen = open.filter(({ kind }) => !seen.includes(kind));
+    if (unseen.length > 0) {
+      await save(thread.id, { ...record!, warning: open });
+      throw new Refusal(`${unseen.map(({ text }) => text).join("; ")}.`);
+    }
+    await save(thread.id, {
+      ...record!,
+      locked: true,
+      ignored: [...new Set([...record!.ignored, ...open.map(({ kind }) => kind)])],
+      warning: [],
+    });
+    await setRefusal(thread.id, null);
+    return subscription;
+  }
+
+  async function admitInTime(client: Client, ctx: { threadId: string; hostId: string }) {
+    let expired = false;
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        expired = true;
+        reject(new Refusal("Checking the subscription took too long. Send the message again."));
+      }, ENVIRONMENT_DEADLINE_MILLISECONDS);
+    });
+    try {
+      return await Promise.race([admit(client, ctx, () => expired), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function environmentFor(
+    client: Client,
+    ctx: { threadId: string | null; hostId: string },
+  ) {
+    // No thread: bb lists models or probes the client, on the default sign-in.
+    if (ctx.threadId === null) return [];
+    let folder: string;
+    let reason: string;
+    try {
+      const subscription = await admitInTime(client, { ...ctx, threadId: ctx.threadId });
+      // Empty is the default folder. Naming ~/.claude is another sign-in for Claude Code.
+      folder = subscription.profile;
+      reason = `The thread runs on the subscription ${subscription.name}`;
+    } catch (error) {
+      folder = NO_SIGN_IN;
+      reason = describe(error);
+      try {
+        await setRefusal(ctx.threadId, reason);
+      } catch (failure) {
+        // The refusal itself matters more than showing why.
+        describe(failure);
+      }
+    }
+    const blank = (name: string) => ({
+      name,
+      value: "",
+      reason: "A key in the environment would bill the API instead of the subscription",
+    });
+    return [
+      {
+        name: client === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME",
+        value: folder,
+        reason,
+        recordValue: true,
+      },
+      ...(client === "claude"
+        ? ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+        : ["CODEX_API_KEY"]
+      ).map(blank),
+    ];
+  }
+
+  for (const [providerId, client] of [
+    ["claude-code", "claude"],
+    ["codex", "codex"],
+  ] as const) {
+    bb.providers.experimental_contributeEnv(providerId, (ctx) => environmentFor(client, ctx));
+  }
+
+  async function threadFacts(threadId: string | null, projectId: string | null) {
+    if (threadId === null) {
+      return {
+        thread: { id: "", projectId: projectId ?? "none", parentThreadId: null, sourceThreadId: null },
+        environment: null,
+      };
+    }
+    const thread = await bb.sdk.threads.get({ threadId });
+    const environment =
+      thread.environmentId === null
+        ? null
+        : await bb.sdk.environments.get({ environmentId: thread.environmentId });
+    return { thread, environment };
+  }
+
+  bb.rpc.register(rpcContract, {
+    async state({ threadId, projectId, providerId, details }): Promise<State> {
+      const state: State = {
+        fatal: null, subscriptions: [], chosen: null, locked: false, warning: [], refusal: null,
+      };
+      const client = clientOf(providerId);
+      if (client === null) return state;
+      let all: Subscription[];
+      try {
+        all = await book(client);
+      } catch (error) {
+        return { ...state, fatal: describe(error) };
+      }
+      const { thread, environment } = await threadFacts(threadId, projectId);
+      const record = await recordFor(thread, client, all);
+      const primary = await primaryHost();
+      const places = details ? await placesOf(environment, thread.projectId, primary) : [];
+      const hard = { folder: await isHard("folder"), quota: await isHard("quota") };
+      const subscriptions = await Promise.all(
+        all.map(async (subscription) => {
+          const issues = details
+            ? await issuesOf(subscription, places, DETAILS_WAIT_MILLISECONDS)
+            : [];
+          const quota = quotas.peek(subscription.name);
+          return {
+            name: subscription.name,
+            purpose: subscription.purpose,
+            left: quota?.left ?? null,
+            resetsAt: quota?.resetsAt ?? null,
+            problems: issues.map(({ text }) => text),
+            selectable: !issues.some(({ kind }) => hard[kind]),
+          };
+        }),
+      );
+      return {
+        fatal: null,
+        subscriptions,
+        chosen: record?.subscription ?? null,
+        locked: record?.locked ?? false,
+        warning: record?.warning.map(({ text }) => text) ?? [],
+        refusal: threadId === null ? null : ((await kv.get<string>(refusalKey(threadId))) ?? null),
+      };
+    },
+
+    async choose({ threadId, projectId, providerId, name }) {
+      const client = clientOf(providerId);
+      if (client === null) throw new Error("This provider has no subscriptions.");
+      const all = await book(client);
+      const subscription = all.find((candidate) => candidate.name === name);
+      if (subscription === undefined) throw new Error(`There is no subscription ${name}.`);
+      if (threadId === null) {
+        await kv.set(choiceKey(projectId, client), name);
+        bb.realtime.publish(CHANGED, { threadId: null });
+        return { ok: true as const };
+      }
+      const { thread } = await threadFacts(threadId, projectId);
+      if ((await recordFor(thread, client, all))?.locked) {
+        throw new Error(
+          "This thread already has history on its subscription. Start a new thread to use another one.",
+        );
+      }
+      await save(threadId, newRecord(subscription));
+      bb.experimental_hooks.recheck("message.dispatch");
+      return { ok: true as const };
+    },
+
+    async ignoreWarning({ threadId }) {
+      const record = await kv.get<ThreadRecord>(threadKey(threadId));
+      if (record && record.warning.length > 0) {
+        await save(threadId, {
+          ...record,
+          ignored: [...new Set([...record.ignored, ...record.warning.map(({ kind }) => kind)])],
+          warning: [],
+        });
+        bb.experimental_hooks.recheck("message.dispatch");
+      }
+      return { ok: true as const };
+    },
+  });
+
+  bb.events.on("thread.deleted", async ({ thread }) => {
+    await kv.delete(threadKey(thread.id));
+    await kv.delete(refusalKey(thread.id));
+  });
+}

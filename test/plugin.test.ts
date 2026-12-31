@@ -1,0 +1,322 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+  createFakePluginHost, makeMessageDispatchHookContext, makeThreadResponse,
+} from "@get-bb/plugin-sdk/testing";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { State } from "../src/contract.js";
+import { NO_SIGN_IN, setup } from "../src/plugin.js";
+import type { Quota } from "../src/quota.js";
+
+const FILE = `
+[subscription first]
+client = claude
+profile = ~/.claude-a
+deny = ~/work
+quota_threshold = 10
+quota_stop = 5
+
+[subscription second]
+client = claude
+profile = ~/.claude-b
+quota_stop = 5
+quota_threshold = 10
+
+[subscription third]
+client = codex
+profile = ~/.codex-a
+`;
+
+/** Plain folders: the rules for repositories have their own test, and git is slow. */
+function makeHome() {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "subscriptions-")));
+  const at = (relative: string) => path.join(root, relative);
+  for (const folder of ["code/own", "work/app", ".claude-a", ".claude-b", ".codex-a", ".codex-b"]) {
+    mkdirSync(at(folder), { recursive: true });
+  }
+  return { root, at, dispose: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+let world: ReturnType<typeof makeHome>;
+let host: ReturnType<typeof createFakePluginHost>;
+let quota: Record<string, Quota | null>;
+let place: string;
+let threads: Map<string, ReturnType<typeof makeThreadResponse>>;
+
+beforeEach(() => {
+  world = makeHome();
+  quota = {};
+  place = world.at("code/own");
+  threads = new Map();
+  writeSettings(FILE);
+  host = createFakePluginHost({
+    pluginId: "subscriptions",
+    sdk: {
+      system: { config: async () => ({ primaryHostId: "here" }) as never },
+      threads: { get: async ({ threadId }: { threadId: string }) => threads.get(threadId)! as never },
+      environments: { get: async () => ({ path: place, additionalPaths: [] }) as never },
+      projects: {
+        list: async () =>
+          [{ id: "p", sources: [{ type: "local_path", hostId: "here", path: place }] }] as never,
+      },
+    },
+  });
+  setup(host.bb, {
+    environ: {},
+    home: world.root,
+    readQuota: async (name) => quota[name] ?? null,
+  });
+});
+afterEach(async () => {
+  await host.harness.lifecycle.dispose();
+  world.dispose();
+});
+
+function writeSettings(text: string) {
+  mkdirSync(world.at(".config/mothership"), { recursive: true });
+  writeFileSync(world.at(".config/mothership/subscriptions.ini"), text);
+}
+
+type ThreadFields = Parameters<typeof makeThreadResponse>[0];
+function thread(id: string, fields: ThreadFields = {}) {
+  const made = makeThreadResponse({
+    id, projectId: "p", providerId: "claude-code", environmentId: null,
+    parentThreadId: null, sourceThreadId: null, ...fields,
+  });
+  threads.set(id, made);
+  return made;
+}
+
+const rpc = <T,>(method: string, input: unknown) =>
+  host.harness.behavior.callRpc(method, input) as Promise<T>;
+const choose = (name: string, threadId: string | null = null, providerId = "claude-code") =>
+  rpc("choose", { threadId, projectId: "p", providerId, name });
+const state = (threadId: string | null = null, details = true) =>
+  rpc<State>("state", { threadId, projectId: "p", providerId: "claude-code", details });
+
+async function dispatch(id: string) {
+  const own = threads.get(id)!;
+  const context = makeMessageDispatchHookContext({ thread: own });
+  return host.harness.inspection.registrations.hooks["message.dispatch"]!({
+    ...context,
+    project: { ...context.project, id: "p" },
+  });
+}
+const environment = async (id: string | null, hostId = "here", providerId = "claude-code") =>
+  Object.fromEntries(
+    (
+      await host.harness.behavior.resolveProviderEnv(providerId, {
+        threadId: id, projectId: "p", hostId,
+      })
+    ).map(({ name, value }) => [name, value]),
+  );
+
+/** bb 0.52 ignores an error here, so a refusal has to be an answer. */
+async function expectRefused(id: string, reason: RegExp, hostId = "here") {
+  expect(await environment(id, hostId)).toMatchObject({
+    CLAUDE_CONFIG_DIR: NO_SIGN_IN, ANTHROPIC_API_KEY: "",
+  });
+  expect(await host.bb.storage.kv.get(`refusal:${id}`)).toMatch(reason);
+}
+
+describe("choosing", () => {
+  it("starts nothing until a subscription is chosen", async () => {
+    thread("t");
+    expect(await dispatch("t")).toMatchObject({ action: "reject", message: /No claude subscription is chosen/ });
+    await expectRefused("t", /No claude subscription is chosen/);
+  });
+
+  it("runs a new thread on the project's choice and blanks API keys", async () => {
+    thread("t");
+    await choose("second");
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+    expect(await environment("t")).toEqual({
+      CLAUDE_CONFIG_DIR: world.at(".claude-b"),
+      ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "",
+    });
+  });
+
+  it("keeps the choices of the two clients apart", async () => {
+    thread("t", { providerId: "codex" });
+    await choose("second");
+    expect(await dispatch("t")).toMatchObject({ action: "reject" });
+    await choose("third", null, "codex");
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+    expect(await environment("t", "here", "codex")).toEqual({
+      CODEX_HOME: world.at(".codex-a"), CODEX_API_KEY: "",
+    });
+  });
+
+  it("holds a thread on its subscription after the first turn", async () => {
+    thread("t");
+    await choose("first");
+    await dispatch("t");
+    await choose("second", "t");
+    expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-b") });
+    await expect(choose("first", "t")).rejects.toThrow(/already has history/);
+    await choose("first");
+    expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-b") });
+    expect(await state("t")).toMatchObject({ chosen: "second", locked: true });
+  });
+
+  it("gives a child and a fork the subscription of the thread they come from", async () => {
+    thread("t");
+    await choose("second");
+    await environment("t");
+    await choose("first");
+    thread("child", { parentThreadId: "t" });
+    thread("fork", { sourceThreadId: "t" });
+    expect(await environment("child")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-b") });
+    expect(await state("fork")).toMatchObject({ chosen: "second", locked: true });
+  });
+
+  it("leaves other providers and requests without a thread alone", async () => {
+    thread("t", { providerId: "pi" });
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+    expect(await environment(null)).toEqual({});
+  });
+});
+
+describe("folder rules", () => {
+  beforeEach(async () => {
+    place = world.at("work/app");
+    thread("t");
+    await choose("first");
+  });
+
+  it("refuses by default, in both checks", async () => {
+    expect(await dispatch("t")).toMatchObject({ action: "reject", message: /kept away from/ });
+    await expectRefused("t", /kept away from/);
+    expect((await state()).subscriptions).toMatchObject([
+      { name: "first", selectable: false }, { name: "second", selectable: true },
+    ]);
+  });
+
+  it("warns when soft, and remembers the answer for this thread only", async () => {
+    await host.harness.behavior.setSettings({ folderLimit: "soft" });
+    expect(await dispatch("t")).toMatchObject({ action: "wait", reason: /kept away from/ });
+    expect((await state("t")).warning).toHaveLength(1);
+    const before = host.harness.inspection.recheckCount;
+    await rpc("ignoreWarning", { threadId: "t" });
+    expect(host.harness.inspection.recheckCount).toBe(before + 1);
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+    await environment("t");
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+    thread("other");
+    expect(await dispatch("other")).toMatchObject({ action: "wait" });
+    thread("child", { parentThreadId: "t" });
+    expect(await dispatch("child")).toMatchObject({ action: "wait" });
+  });
+
+  it("goes back to refusing when the limit becomes hard", async () => {
+    await host.harness.behavior.setSettings({ folderLimit: "soft" });
+    await dispatch("t");
+    await rpc("ignoreWarning", { threadId: "t" });
+    await host.harness.behavior.setSettings({ folderLimit: "hard" });
+    expect(await dispatch("t")).toMatchObject({ action: "reject" });
+    await expectRefused("t", /kept away from/);
+  });
+
+  it("drops a warning nobody may answer any more", async () => {
+    await host.harness.behavior.setSettings({ folderLimit: "soft" });
+    await dispatch("t");
+    await host.harness.behavior.setSettings({ folderLimit: "hard" });
+    await expectRefused("t", /kept away from/);
+    expect((await state("t")).warning).toEqual([]);
+  });
+
+  it("takes Send now on a warning as an answer, but not a turn that never warned", async () => {
+    await host.harness.behavior.setSettings({ folderLimit: "soft" });
+    await expectRefused("t", /kept away from/);
+    expect((await state("t")).warning).toHaveLength(1);
+    expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
+    expect((await state("t")).refusal).toBeNull();
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+  });
+});
+
+describe("quota", () => {
+  beforeEach(async () => {
+    thread("t");
+    await choose("second");
+  });
+
+  it("warns below quota_stop by default, not at it", async () => {
+    quota.second = { left: 5, resetsAt: null };
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+    quota.first = { left: 4, resetsAt: null };
+    await choose("first", "t");
+    expect(await dispatch("t")).toMatchObject({ action: "wait", reason: /4% of its quota left/ });
+  });
+
+  it("refuses when hard", async () => {
+    quota.second = { left: 1, resetsAt: null };
+    await host.harness.behavior.setSettings({ quotaLimit: "hard" });
+    expect(await dispatch("t")).toMatchObject({ action: "reject", message: /1% of its quota/ });
+  });
+
+  it("asks a child thread nothing that its parent already answered", async () => {
+    quota.second = { left: 1, resetsAt: null };
+    await dispatch("t");
+    await rpc("ignoreWarning", { threadId: "t" });
+    thread("child", { parentThreadId: "t" });
+    expect(await dispatch("child")).toEqual({ action: "proceed" });
+  });
+
+  it("does not hold a thread because the quota is unknown", async () => {
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+  });
+});
+
+describe("what cannot be trusted stops the thread, also with soft limits", () => {
+  beforeEach(async () => {
+    thread("t");
+    await choose("second");
+    await host.harness.behavior.setSettings({ folderLimit: "soft", quotaLimit: "soft" });
+  });
+  const stops = (reason: RegExp, hostId?: string) => expectRefused("t", reason, hostId);
+
+  it.each([
+    ["a broken file", FILE + "\nnonsense", /cannot be used/],
+    ["a subscription that is gone", FILE.replace("[subscription second]", "[subscription renamed]"), /No claude subscription is chosen/],
+    ["a profile folder that is gone", FILE.replace("~/.claude-b", "~/.claude-gone"), /does not exist/],
+  ])("%s", async (_name, text, reason) => {
+    writeSettings(text);
+    expect(await dispatch("t")).toMatchObject({ action: "reject", message: reason });
+    await stops(reason);
+  });
+
+  it("a profile that moved after the thread began", async () => {
+    await environment("t");
+    writeSettings(FILE.replace("~/.claude-b", "~/.codex-b"));
+    await stops(/profile folder of second changed/);
+  });
+
+  it("another machine", async () => {
+    await stops(/runs on another one/, "elsewhere");
+  });
+
+  it("a check that takes too long, and it leaves no trace when it ends later", async () => {
+    let release = () => {};
+    host.harness.sdk.stub("system.config", () =>
+      new Promise((resolve) => {
+        release = () => resolve({ primaryHostId: "here" });
+      }) as never,
+    );
+    const started = Date.now();
+    await stops(/took too long/);
+    expect(Date.now() - started).toBeLessThan(4_800);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await host.bb.storage.kv.get("thread:t")).toBeUndefined();
+  });
+
+  it("an error in the plugin itself", async () => {
+    host.harness.sdk.stub("system.config", async () => {
+      throw new Error("boom");
+    });
+    expect(await dispatch("t")).toMatchObject({ action: "reject", message: /plugin failed/ });
+    await stops(/plugin failed/);
+  });
+});
