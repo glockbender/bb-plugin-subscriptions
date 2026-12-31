@@ -178,6 +178,67 @@ describe("choosing", () => {
   });
 });
 
+describe("things that happen at the same time", () => {
+  /** Stops the next check in the middle, where it waits for bb. */
+  function pauseCheck() {
+    let resume = () => {};
+    let reached = () => {};
+    const waiting = new Promise<void>((resolve) => { reached = resolve; });
+    host.harness.sdk.stub("system.config", () => {
+      host.harness.sdk.stub("system.config", async () => ({ primaryHostId: "here" }) as never);
+      return new Promise((resolve) => {
+        resume = () => resolve({ primaryHostId: "here" });
+        reached();
+      }) as never;
+    });
+    return { waiting, resume: () => resume() };
+  }
+  beforeEach(async () => {
+    thread("t");
+    await choose("second");
+    await dispatch("t");
+  });
+
+  it("keeps the thread on its subscription when a second message is checked during the first turn", async () => {
+    const pause = pauseCheck();
+    const second = dispatch("t");
+    await pause.waiting;
+    await environment("t");
+    pause.resume();
+    await second;
+    await expect(choose("first", "t")).rejects.toThrow(/already has history/);
+  });
+
+  it("takes an answer given while the message is checked again", async () => {
+    quota.first = { left: 1, resetsAt: null };
+    await choose("first", "t");
+    await dispatch("t");
+    const pause = pauseCheck();
+    const message = dispatch("t");
+    await pause.waiting;
+    await rpc("ignoreWarning", { threadId: "t" });
+    pause.resume();
+    expect(await message).toEqual({ action: "proceed" });
+  });
+
+  it("does not send on one subscription what was checked for another", async () => {
+    const pause = pauseCheck();
+    const message = dispatch("t");
+    await pause.waiting;
+    await choose("first", "t");
+    pause.resume();
+    expect(await message).toMatchObject({ action: "reject", message: /changed during the check/ });
+    expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
+  });
+});
+
+it("refuses a turn whose folder is unknown when the subscription has folder rules", async () => {
+  thread("t");
+  host.harness.sdk.stub("projects.list", async () => [] as never);
+  await choose("first");
+  await expectRefused("t", /folder is not known/);
+});
+
 describe("folder rules", () => {
   beforeEach(async () => {
     place = world.at("work/app");

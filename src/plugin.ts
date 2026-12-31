@@ -102,10 +102,42 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     return own;
   }
 
-  const save = async (threadId: string, record: ThreadRecord) => {
-    await kv.set(threadKey(threadId), record);
-    bb.realtime.publish(CHANGED, { threadId });
-  };
+  const turns = new Map<string, Promise<unknown>>();
+  /**
+   * Changes a thread's record as it is now, one change at a time. A check takes
+   * seconds, and what it read at its start may be old: writing that back could
+   * unlock a thread that has begun, or undo a choice.
+   */
+  function change<T>(
+    threadId: string,
+    step: (current: ThreadRecord | null) => Promise<{ next: ThreadRecord | null; result: T }>,
+  ): Promise<T> {
+    const run = async () => {
+      const current = (await kv.get<ThreadRecord>(threadKey(threadId))) ?? null;
+      const { next, result } = await step(current);
+      if (next !== null) {
+        await kv.set(threadKey(threadId), next);
+        bb.realtime.publish(CHANGED, { threadId });
+      }
+      return result;
+    };
+    const mine = (turns.get(threadId) ?? Promise.resolve()).then(run, run);
+    turns.set(threadId, mine);
+    const clean = () => {
+      if (turns.get(threadId) === mine) turns.delete(threadId);
+    };
+    mine.then(clean, clean);
+    return mine;
+  }
+
+  /** The record to build on: the current one, if it is still for the checked subscription. */
+  function stillFor(checked: ThreadRecord, current: ThreadRecord | null): ThreadRecord {
+    if (current === null || current.client !== checked.client) return checked;
+    if (current.subscription !== checked.subscription) {
+      throw new Refusal("The subscription changed during the check. Send the message again.");
+    }
+    return current;
+  }
 
   async function setRefusal(threadId: string, text: string | null): Promise<void> {
     const before = (await kv.get<string>(refusalKey(threadId))) ?? null;
@@ -248,7 +280,12 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     for (const issue of issues) {
       if (await isHard(issue.kind)) {
         // A warning from before the limit became hard would offer to continue.
-        if (record.warning.length > 0) await save(threadId, { ...record, warning: [] });
+        if (record.warning.length > 0) {
+          await change(threadId, async (current) => ({
+            next: current && { ...current, warning: [] },
+            result: null,
+          }));
+        }
         throw new Refusal(`${issue.text}.`);
       }
       if (!record.ignored.includes(issue.kind)) open.push(issue);
@@ -272,12 +309,17 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
       const primary = await primaryHost();
       if (ctx.host !== null) requireThisMachine(ctx.host.id, primary);
       const places = await placesOf(ctx.environment, ctx.project.id, primary);
-      const open = await unanswered(
+      const found = await unanswered(
         ctx.thread.id,
         record!,
         await issuesOf(subscription, places, QUOTA_WAIT_MILLISECONDS),
       );
-      await save(ctx.thread.id, { ...record!, warning: open });
+      const open = await change(ctx.thread.id, async (current) => {
+        const now = stillFor(record!, current);
+        // The user may have answered while the check ran.
+        const open = found.filter(({ kind }) => !now.ignored.includes(kind));
+        return { next: { ...now, warning: open }, result: open };
+      });
       await setRefusal(ctx.thread.id, null);
       if (open.length === 0) return { action: "proceed" };
       const reason = open.map(({ text }) => text).join("; ");
@@ -310,26 +352,31 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         ? null
         : await bb.sdk.environments.get({ environmentId: thread.environmentId });
     const places = await placesOf(environment, thread.projectId, ctx.hostId);
+    if (places.length === 0 && hasFolderRules(subscription)) {
+      throw new Refusal(
+        `${subscription.name} has folder rules, and the thread's folder is not known.`,
+      );
+    }
     const open = await unanswered(
       thread.id,
       record!,
       await issuesOf(subscription, places, ENVIRONMENT_QUOTA_WAIT_MILLISECONDS),
     );
-    // The turn was already refused for time; it must leave no trace of having run.
-    if (expired()) return subscription;
-    // A turn that comes this far with a warning on screen was sent with "Send now".
-    const seen = record!.warning.map(({ kind }) => kind);
-    const unseen = open.filter(({ kind }) => !seen.includes(kind));
-    if (unseen.length > 0) {
-      await save(thread.id, { ...record!, warning: open });
-      throw new Refusal(`${unseen.map(({ text }) => text).join("; ")}.`);
-    }
-    await save(thread.id, {
-      ...record!,
-      locked: true,
-      ignored: [...new Set([...record!.ignored, ...open.map(({ kind }) => kind)])],
-      warning: [],
+    const unseen = await change(thread.id, async (current) => {
+      // The turn was already refused for time; it must leave no trace of having run.
+      if (expired()) return { next: null, result: [] };
+      const now = stillFor(record!, current);
+      // A turn that comes this far with a warning on screen was sent with "Send now".
+      const seen = now.warning.map(({ kind }) => kind);
+      const unseen = open.filter(
+        ({ kind }) => !seen.includes(kind) && !now.ignored.includes(kind),
+      );
+      if (unseen.length > 0) return { next: { ...now, warning: open }, result: unseen };
+      const ignored = [...new Set([...now.ignored, ...open.map(({ kind }) => kind)])];
+      return { next: { ...now, locked: true, ignored, warning: [] }, result: [] };
     });
+    if (unseen.length > 0) throw new Refusal(`${unseen.map(({ text }) => text).join("; ")}.`);
+    if (expired()) return subscription;
     await setRefusal(thread.id, null);
     return subscription;
   }
@@ -470,26 +517,25 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         return { ok: true as const };
       }
       const { thread } = await threadFacts(threadId, projectId);
-      if ((await recordFor(thread, client, all))?.locked) {
-        throw new Error(
-          "This thread already has history on its subscription. Start a new thread to use another one.",
-        );
-      }
-      await save(threadId, newRecord(subscription));
+      await change(threadId, async () => {
+        if ((await recordFor(thread, client, all))?.locked) {
+          throw new Error(
+            "This thread already has history on its subscription. Start a new thread to use another one.",
+          );
+        }
+        return { next: newRecord(subscription), result: null };
+      });
       bb.experimental_hooks.recheck("message.dispatch");
       return { ok: true as const };
     },
 
     async ignoreWarning({ threadId }) {
-      const record = await kv.get<ThreadRecord>(threadKey(threadId));
-      if (record && record.warning.length > 0) {
-        await save(threadId, {
-          ...record,
-          ignored: [...new Set([...record.ignored, ...record.warning.map(({ kind }) => kind)])],
-          warning: [],
-        });
-        bb.experimental_hooks.recheck("message.dispatch");
-      }
+      const answered = await change(threadId, async (current) => {
+        if (current === null || current.warning.length === 0) return { next: null, result: false };
+        const ignored = [...new Set([...current.ignored, ...current.warning.map(({ kind }) => kind)])];
+        return { next: { ...current, ignored, warning: [] }, result: true };
+      });
+      if (answered) bb.experimental_hooks.recheck("message.dispatch");
       return { ok: true as const };
     },
   });
