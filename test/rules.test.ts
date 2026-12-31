@@ -62,7 +62,27 @@ it("asks once at a time, remembers the answer, and does not wait for a slow one"
   expect(await quotas.get("one", 1_000)).toEqual({ left: 50, resetsAt: null });
   expect(calls).toBe(1);
   clock = 121_000;
-  expect(quotas.peek("one")).toBeNull();
-  expect(await quotas.get("one", 10)).toBeNull();
+  // The new answer is late, so the last one counts.
+  expect(await quotas.get("one", 10)).toEqual({ left: 50, resetsAt: null });
   expect(calls).toBe(2);
+});
+
+it("keeps the last quota when a reading fails, until its reset", async () => {
+  let clock = 0;
+  const answers = [{ left: 1, resetsAt: new Date(500_000).toISOString() }];
+  const quotas = cachedQuota(
+    async () => {
+      const answer = answers.pop();
+      if (answer === undefined) throw new Error("offline");
+      return answer;
+    },
+    () => {},
+    () => clock,
+  );
+  expect((await quotas.get("one", 100))?.left).toBe(1);
+  clock = 200_000;
+  expect((await quotas.get("one", 100))?.left).toBe(1);
+  clock = 500_000;
+  expect(await quotas.get("one", 100)).toBeNull();
+  expect(quotas.peek("one")).toBeNull();
 });

@@ -30,8 +30,9 @@ export type Dependencies = {
 /** A reason to refuse that the user is meant to read. */
 class Refusal extends Error {}
 
-// bb gives the checkpoint ten seconds, and the folder rules need some of them.
-const QUOTA_WAIT_MILLISECONDS = 4_000;
+// The first answer about a Claude subscription takes six to seven seconds, and bb
+// gives the checkpoint ten. Folder rules are judged at the same time.
+const QUOTA_WAIT_MILLISECONDS = 8_000;
 // bb 0.52 drops an answer that takes five seconds and starts the client on the
 // default sign-in, so the second check answers for itself before that.
 const ENVIRONMENT_DEADLINE_MILLISECONDS = 4_000;

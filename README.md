@@ -44,8 +44,10 @@ profile = ~/.codex-two
 ```
 
 Without `profile` the client's default folder is used. Quotas come from
-`mothership agent limits`. When that command is missing or fails, the quota shows
-as unknown and does not hold a thread.
+`mothership agent limits`. The last answer counts
+until its reset. When there is none (the command is missing, fails, or takes more
+than eight seconds the first time), the quota is unknown and does not hold a
+thread.
 
 ## Install
 

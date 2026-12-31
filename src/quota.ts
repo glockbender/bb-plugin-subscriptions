@@ -50,7 +50,11 @@ export function quotaFromMothership(home: string): ReadQuota {
 
 const FRESH_MILLISECONDS = 2 * 60_000;
 
-/** Remembers an answer for two minutes; a caller that cannot wait gets null and the answer lands later. */
+/**
+ * Asks again after two minutes. Until the new answer is there, or when it fails,
+ * the last one counts: before a reset the quota only shrinks, so an old answer is
+ * never too strict.
+ */
 export function cachedQuota(
   read: ReadQuota,
   onError: (message: string) => void,
@@ -62,13 +66,18 @@ export function cachedQuota(
     const entry = known.get(name);
     return entry !== undefined && now() - entry.at < FRESH_MILLISECONDS ? entry : undefined;
   };
+  const last = (name: string): Quota | null => {
+    const quota = known.get(name)?.quota ?? null;
+    const reset = quota?.resetsAt ? Date.parse(quota.resetsAt) : Number.NaN;
+    return reset <= now() ? null : quota;
+  };
   const start = (name: string) => {
     const current = running.get(name);
     if (current !== undefined) return current;
     const reading = read(name)
       .catch((error: unknown) => {
         onError(error instanceof Error ? error.message : String(error));
-        return null;
+        return last(name);
       })
       .then((quota) => {
         known.set(name, { at: now(), quota });
@@ -79,13 +88,12 @@ export function cachedQuota(
     return reading;
   };
   return {
-    peek: (name: string): Quota | null => fresh(name)?.quota ?? null,
+    peek: last,
     async get(name: string, waitMilliseconds: number): Promise<Quota | null> {
-      const entry = fresh(name);
-      if (entry !== undefined) return entry.quota;
+      if (fresh(name) !== undefined) return last(name);
       let timer: NodeJS.Timeout | undefined;
-      const limit = new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), waitMilliseconds);
+      const limit = new Promise<Quota | null>((resolve) => {
+        timer = setTimeout(() => resolve(last(name)), waitMilliseconds);
       });
       try {
         return await Promise.race([start(name), limit]);
