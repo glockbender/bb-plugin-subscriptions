@@ -58,9 +58,9 @@ another account is not tested.
 
 ## Subscriptions file
 
-The plugin reads the file of
-[mothership](https://github.com/glockbender/mothership),
-`~/.config/mothership/subscriptions.ini`, and never writes it:
+The plugin reads `~/.config/mothership/subscriptions.ini` and never writes it. The
+file is shared with mothership, a command-line tool that is not public; the plugin
+works without it:
 
 ```ini
 [subscription one]
@@ -129,5 +129,5 @@ npm run build
 ```
 
 `test/parity.test.ts` compares the file reader and the folder rules with
-mothership's own code. It looks in `~/PersonalProjects/mothership`, or in
+mothership's own code, so it runs only on the author's machine. It looks in `~/PersonalProjects/mothership`, or in
 `MOTHERSHIP_SCRIPTS`, and is skipped when neither is there.
