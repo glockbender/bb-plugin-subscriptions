@@ -1,7 +1,9 @@
 import {
+  experimental_toolPresentation,
   BRIDGE_JSON_RPC_ERRORS,
   BRIDGE_NOTIFICATION_METHODS,
   BRIDGE_REQUEST_METHODS,
+  BRIDGE_INBOUND_REQUEST_METHODS,
   PROVIDER_BRIDGE_PROTOCOL_VERSION,
   THREAD_DELTA_GRAMMAR_V3,
   THREAD_DELTA_NOTIFICATION_METHOD,
@@ -27,6 +29,10 @@ type Thread = {
   working: boolean;
   text: string | null;
   tools: Map<string, Shown>;
+  /** Calls that are not allowed yet, by id, with the tool's name. */
+  undecided: Map<string, string>;
+  /** Whether bb may put a permission prompt to the person. */
+  mayAsk: boolean;
   /** Called at the end of the turn. */
   ended: (() => void)[];
 };
@@ -43,6 +49,8 @@ class BridgeError extends Error {
 export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (line: string) => void }) {
   const io = createBridgeIo<Record<string, unknown>>({ write });
   const threads = new Map<string, Thread>();
+  const answers = new Map<unknown, (answer: { result?: unknown; error?: unknown }) => void>();
+  let requests = 0;
 
   const notify = (method: string, params: object) => io.send({ jsonrpc: "2.0", method, params });
   const emit = (threadId: string, ...deltas: ThreadDelta[]) =>
@@ -52,6 +60,17 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     if (thread.text === null) return;
     emit(threadId, { kind: "item.textClose", key: { providerItemId: thread.text }, channel: "agentMessage" });
     thread.text = null;
+  }
+
+  /** A call that was refused without a prompt has no known input. */
+  function openTool(threadId: string, thread: Thread, id: string, tool: string, input?: Record<string, unknown>): Shown {
+    thread.undecided.delete(id);
+    const call: Shown = input === undefined
+      ? { item: { type: "tool", tool }, presentation: experimental_toolPresentation(tool) }
+      : shown(id, tool, input, thread.place.cwd);
+    thread.tools.set(id, call);
+    emit(threadId, { kind: "item.open", key: { providerItemId: id }, ...call });
+    return call;
   }
 
   function closeTool(threadId: string, thread: Thread, id: string, status: "completed" | "failed" | "interrupted", text: string) {
@@ -70,6 +89,7 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
 
   function endTurn(threadId: string, thread: Thread, status: "completed" | "failed" | "interrupted", message?: string) {
     closeText(threadId, thread);
+    thread.undecided.clear();
     for (const id of [...thread.tools.keys()]) closeTool(threadId, thread, id, "interrupted", "");
     thread.working = false;
     emit(threadId, { kind: "turn.boundary", status, ...(message === undefined ? {} : { error: { message } }) });
@@ -90,21 +110,56 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
         return emit(threadId, {
           kind: "item.textDelta", key: { providerItemId: message.item }, channel: "agentMessage", text: message.text,
         });
-      case "tool": {
+      case "tool":
         closeText(threadId, thread);
-        const tool = shown(message.id, message.tool, message.input, thread.place.cwd);
-        thread.tools.set(message.id, tool);
-        return emit(threadId, { kind: "item.open", key: { providerItemId: message.id }, ...tool });
-      }
+        if (message.input === undefined) return void thread.undecided.set(message.id, message.tool);
+        return void openTool(threadId, thread, message.id, message.tool, message.input);
       case "toolEnd":
+        if (thread.undecided.has(message.id)) openTool(threadId, thread, message.id, thread.undecided.get(message.id)!);
         return closeTool(threadId, thread, message.id, message.failed ? "failed" : "completed", message.text);
+      case "ask":
+        return void ask(threadId, thread, message.file);
       case "end":
         return endTurn(threadId, thread, message.reason === "aborted" ? "interrupted" : "completed");
     }
   }
 
+  /** Puts a permission prompt of Claude Code to the person in bb. Only an explicit yes allows the call. */
+  async function ask(threadId: string, thread: Thread, file: string) {
+    const session = thread.session!;
+    const { tool_name: tool, tool_input: input } = session.asked(file);
+    const undecided = () => [...thread.undecided].find(([, name]) => name === tool)?.[0];
+    // The prompt and the call come from two processes, in either order.
+    for (const end = Date.now() + 1_000; undecided() === undefined && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+    const itemId = undecided() ?? file;
+    const { item, presentation } = openTool(threadId, thread, itemId, tool, input);
+    const subject =
+      item.type === "command" ? { kind: "command", itemId, command: item.command, cwd: item.cwd, actions: [{ type: "unknown", command: item.command }], sessionGrant: null }
+      : item.type === "fileChange" ? { kind: "file_change", itemId, writeScope: null, sessionGrant: null }
+      : { kind: "tool_use", itemId, tool, presentation };
+    let allowed = false;
+    if (thread.mayAsk) {
+      try {
+        const answer = await request(BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest, {
+          threadId, providerThreadId: session.id, turnId: null,
+          payload: { kind: "approval", subject, reason: null, availableDecisions: ["allow_once", "deny"] },
+        });
+        allowed = (answer as { decision?: string } | undefined)?.decision === "allow_once";
+      } catch {}
+    }
+    session.answer(file, allowed ? { behavior: "allow" } : { behavior: "deny", message: "The user did not allow this call" });
+  }
+
+  function request(method: string, params: object): Promise<unknown> {
+    const id = `live-${++requests}`;
+    return new Promise((resolve, reject) => {
+      answers.set(id, ({ result, error }) => (error === undefined ? resolve(result) : reject(error)));
+      io.send({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
   async function open(threadId: string, place: SessionPlace, resume?: string) {
-    const thread: Thread = { place, sent: 0, working: false, text: null, tools: new Map(), ended: [] };
+    const thread: Thread = { place, sent: 0, working: false, text: null, tools: new Map(), undecided: new Map(), mayAsk: false, ended: [] };
     thread.session = await openSession(place, resume, {
       onMessage: (message) => hear(threadId, thread, message),
       onExit: () => {},
@@ -123,11 +178,16 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
   }
 
   function say(
-    { threadId, input, clientRequestId }: ReturnType<typeof turnStartParamsSchema.parse>,
+    { threadId, input, clientRequestId, options }: ReturnType<typeof turnStartParamsSchema.parse>,
     wait: boolean,
   ) {
     const thread = threadOf(threadId);
     const text = input.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+    // The mode belongs to the running process, and going on in a wider one than bb shows would be wrong.
+    if ((options.permissionMode === "full") !== thread.place.full) {
+      throw new BridgeError(BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Claude keeps the access a thread was started with. Start a new thread to change it.");
+    }
+    thread.mayAsk = options.permissionEscalation === "ask";
     thread.sent++;
     thread.session.tell({ kind: "say", id: clientRequestId, text, wait });
     return {};
@@ -143,8 +203,8 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     });
   }
 
-  const placeOf = ({ cwd, options }: { cwd: string; options: { model?: string; envVars?: Record<string, string> } }): SessionPlace =>
-    ({ dataDir, cwd, model: options.model, envVars: options.envVars });
+  const placeOf = ({ cwd, options }: { cwd: string; options: { model?: string; permissionMode: string; envVars?: Record<string, string> } }): SessionPlace =>
+    ({ dataDir, cwd, full: options.permissionMode === "full", model: options.model, envVars: options.envVars });
 
   const methods: Record<string, (params: unknown) => unknown> = {
     [BRIDGE_REQUEST_METHODS.initialize]: (raw) => {
@@ -191,8 +251,13 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     },
   };
 
-  async function handle({ id, method, params }: { id?: string | number; method?: string; params?: unknown }) {
-    if (method === undefined || id === undefined) return;
+  async function handle({ id, method, params, ...answer }: { id?: string | number; method?: string; params?: unknown; result?: unknown; error?: unknown }) {
+    if (method === undefined) {
+      answers.get(id)?.(answer);
+      answers.delete(id);
+      return;
+    }
+    if (id === undefined) return;
     try {
       const run = Object.hasOwn(methods, method) ? methods[method]! : undefined;
       if (run === undefined) throw new BridgeError(BRIDGE_JSON_RPC_ERRORS.METHOD_NOT_FOUND, `Unknown method ${method}`);

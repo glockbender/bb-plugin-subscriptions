@@ -13,6 +13,14 @@ async function tell($: any, message: object) {
   await $.process.send({ token: out, text: `${JSON.stringify(message)}\n` });
 }
 
+/**
+ * The engine does not let a plugin pass on the input of a call that is not allowed yet.
+ * Then only its id goes out, and bb gets the input with the permission prompt.
+ */
+async function tellCall($: any, { id, tool, json }: { id: string; tool: string; json: string }) {
+  await tell($, { kind: "tool", id, tool, input: JSON.parse(json || "{}") }).catch(() => tell($, { kind: "tool", id, tool }));
+}
+
 async function connect($: any) {
   const env = await $.process.hookEnv();
   const folder = `${env.CLAUDE_PLUGIN_ROOT}/../threads/${env.CLAUDE_CODE_SESSION_ID}`;
@@ -78,26 +86,33 @@ export const register: Register = (on) => {
 
   on("turn.step", async function* ($, e, next) {
     const answer = next(e);
+    let call: { id: string; tool: string; json: string } | undefined;
     for (;;) {
       const piece = await answer.next();
-      if (piece.done) return piece.value;
-      if (e.agentId === undefined && piece.value.kind === "text") {
-        await tell($, { kind: "text", item: `${e.turnId}:${e.index}:${piece.value.index}`, text: piece.value.text });
+      if (piece.done) {
+        if (call !== undefined) await tellCall($, call);
+        return piece.value;
       }
-      yield piece.value;
+      const part = piece.value;
+      if (e.agentId === undefined) {
+        if (call !== undefined && part.kind !== "input" && part.kind !== "engine") {
+          await tellCall($, call);
+          call = undefined;
+        }
+        if (part.kind === "text") await tell($, { kind: "text", item: `${e.turnId}:${e.index}:${part.index}`, text: part.text });
+        else if (part.kind === "tool") call = { id: part.id, tool: part.name, json: "" };
+        else if (part.kind === "input" && call !== undefined) call.json += part.json;
+      }
+      yield part;
     }
   });
 
   on("tool.call", async ($, e, next) => {
-    const { tool, tool_use_id: id, agentId, ...input } = e as any;
-    if (agentId !== undefined || id === undefined) return next(e);
-    await tell($, { kind: "tool", id, tool, input });
+    const { tool_use_id: id, agentId } = e as any;
     const answer = await next(e);
-    await tell($, {
-      kind: "toolEnd", id,
-      failed: answer.deny !== undefined || answer.isError === true,
-      text: (answer.deny ?? answer.text ?? "").slice(0, 200_000),
-    });
+    if (agentId !== undefined || id === undefined) return answer;
+    const text = (answer.deny ?? answer.text ?? "").slice(0, 200_000);
+    await tell($, { kind: "toolEnd", id, failed: answer.deny !== undefined || answer.isError === true, text }).catch(() => {});
     return answer;
   });
 
