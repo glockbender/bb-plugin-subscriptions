@@ -236,10 +236,18 @@ describe("choosing", () => {
     expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: "" });
   });
 
-  it("leaves other providers and requests without a thread alone", async () => {
+  it("answers questions about the client itself on the first subscription that is there", async () => {
+    expect(await environment(null)).toEqual({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
+    rmSync(world.at(".claude-a"), { recursive: true });
+    expect(await environment(null)).toEqual({ CLAUDE_CONFIG_DIR: world.at(".claude-b") });
+    expect(await environment(null, "elsewhere")).toEqual({});
+    writeSettings("broken");
+    expect(await environment(null)).toEqual({});
+  });
+
+  it("leaves other providers alone", async () => {
     thread("t", { providerId: "pi" });
     expect(await dispatch("t")).toEqual({ action: "proceed" });
-    expect(await environment(null)).toEqual({});
   });
 });
 

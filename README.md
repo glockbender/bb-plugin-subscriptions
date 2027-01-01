@@ -109,7 +109,8 @@ npx bb plugin install .
   printf /dev/null/refused | bb machine env set CODEX_HOME
   ```
 
-  `claude` and `codex` started by hand in a bb terminal then have no sign-in
+  Without a thread, for example to list models, bb gets the first subscription
+  of the file. `claude` and `codex` started by hand in a bb terminal then have no sign-in
   either, unless you set the variable there.
 - If another plugin sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, bb keeps the value
   of the plugin it loaded first.

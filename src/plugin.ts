@@ -64,6 +64,7 @@ type ThreadFacts = {
 };
 type Folders = { path: string | null; additionalPaths: { path: string }[] };
 
+const PROFILE_VARIABLE = { claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME" } as const;
 /** An edit prepares its turn this long at most; normally the end of the turn comes first. */
 const STARTING_MILLISECONDS = 60_000;
 
@@ -452,12 +453,33 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     }
   }
 
+  /**
+   * Without a thread bb lists models or probes the client; no conversation goes
+   * along. Any sign-in will do, and the default one may be closed on purpose.
+   */
+  async function probeEnvironment(client: Client, hostId: string) {
+    try {
+      requireThisMachine(hostId, await primaryHost());
+      for (const subscription of await book(client)) {
+        if ((await absence(folderOf(subscription, home))) !== "") continue;
+        return [{
+          name: PROFILE_VARIABLE[client],
+          value: subscription.profile,
+          reason: `bb asks about the client on the first subscription, ${subscription.name}`,
+          recordValue: true,
+        }];
+      }
+    } catch (error) {
+      describe(error);
+    }
+    return [];
+  }
+
   async function environmentFor(
     client: Client,
     ctx: { threadId: string | null; hostId: string },
   ) {
-    // No thread: bb lists models or probes the client, on the default sign-in.
-    if (ctx.threadId === null) return [];
+    if (ctx.threadId === null) return probeEnvironment(client, ctx.hostId);
     let folder: string;
     let reason: string;
     let moved = false;
@@ -484,7 +506,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     });
     return [
       {
-        name: client === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME",
+        name: PROFILE_VARIABLE[client],
         value: folder,
         reason,
         recordValue: true,
