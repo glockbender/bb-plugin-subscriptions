@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Reply } from "./fake-anthropic.js";
 import { go, started, sentences, waiting, type World } from "./helpers.js";
@@ -23,6 +23,19 @@ describe("stopping", () => {
     expect(await world.boundary(2)).toMatchObject({ status: "completed" });
     expect(world.text().at(-1)).toBe("Back");
     expect(await world.pid()).toEqual(before);
+  });
+
+  it("ends a turn in bb whose end got lost on the way", async () => {
+    world = await liveWorld(() => ({ text: ["Hello"] }));
+    const thread = await world.start();
+    await world.say(thread, "first");
+    await world.boundary();
+    appendFileSync(world.at(`data/threads/${thread}/out`), '{"kind":"turn"}\n');
+    await until("the turn", () => world.kinds("turn.open")[1]);
+    await world.stop(thread);
+    expect(await world.boundary(2)).toMatchObject({ status: "interrupted" });
+    await world.say(thread, "second");
+    expect(await world.boundary(3)).toMatchObject({ status: "completed" });
   });
 
   it("leaves a command working, and Claude picks up its result", async () => {

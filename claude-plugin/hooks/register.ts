@@ -28,6 +28,12 @@ async function tellCall($: EngineInterface, { id, tool, json }: { id: string; to
   await tell($, { kind: "tool", id, tool, input: JSON.parse(json || "{}") }).catch(() => {});
 }
 
+/** The engine also refuses a text that repeats a call the person did not allow. The turn goes on, so bb gets a note instead. */
+async function tellText($: EngineInterface, item: string, text: string) {
+  await tell($, { kind: "text", item, text }).catch(() =>
+    tell($, { kind: "text", item, text: "[A part that repeats a call you did not allow is not shown here.]" }));
+}
+
 async function connect($: EngineInterface) {
   const env = await $.process.hookEnv();
   const folder = `${env.CLAUDE_PLUGIN_ROOT}/../threads/${env.CLAUDE_CODE_SESSION_ID}`;
@@ -79,6 +85,8 @@ async function obey($: EngineInterface, order: any) {
   if (order.kind === "stop") {
     if (running !== undefined) await $.turn.abort({ turnId: running });
     else if (waiting > 0) stopNext = true;
+    // bb may still wait for an end that did not reach it.
+    else await tell($, { kind: "idle" });
   }
 }
 
@@ -140,7 +148,7 @@ export const register: Register = (on) => {
           await tellCall($, call);
           call = undefined;
         }
-        if (part.kind === "text") await tell($, { kind: "text", item: `${e.turnId}:${e.index}:${part.index}`, text: part.text });
+        if (part.kind === "text") await tellText($, `${e.turnId}:${e.index}:${part.index}`, part.text);
         else if (part.kind === "tool") {
           call = { id: part.id, tool: part.name, json: "" };
           // Before the call can run or ask, so that bb knows which call a permission prompt is about.
@@ -157,7 +165,8 @@ export const register: Register = (on) => {
     const answer = await next(e);
     if (agentId !== undefined || id === undefined) return answer;
     const text = (answer.deny ?? answer.text ?? "").slice(0, 200_000);
-    await tell($, { kind: "toolEnd", id, failed: answer.deny !== undefined || answer.isError === true, text }).catch(() => {});
+    const end = { kind: "toolEnd", id, failed: answer.deny !== undefined || answer.isError === true };
+    await tell($, { ...end, text }).catch(() => tell($, { ...end, text: "" }));
     return answer;
   });
 
@@ -166,7 +175,8 @@ export const register: Register = (on) => {
     if (e.turnId === hushed) hushed = undefined;
     else if (e.agentId === undefined) {
       running = undefined;
-      await tell($, { kind: "end", reason: e.reason, text: e.answer ?? "" });
+      // Without the answer: the engine may refuse to pass it on, and then bb would wait for this end forever.
+      await tell($, { kind: "end", reason: e.reason });
     } else await tell($, { kind: "helperEnd", id: e.agentId, reason: e.reason });
     return completed;
   });

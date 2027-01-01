@@ -28,7 +28,9 @@ export type SessionMessage =
   | { kind: "helper"; id: string; about: string }
   | { kind: "helperEnd"; id: string; reason: string }
   | { kind: "ask"; file: string }
-  | { kind: "end"; reason: "answer" | "aborted" | "refusal" | "error"; text?: string };
+  | { kind: "end"; reason: "answer" | "aborted" | "refusal" | "error" }
+  /** The answer to a `stop` when no turn runs. */
+  | { kind: "idle" };
 
 /** A permission prompt of Claude Code, as its PermissionRequest hook receives it. */
 export type Ask = { tool_name: string; tool_input: Record<string, unknown> };
