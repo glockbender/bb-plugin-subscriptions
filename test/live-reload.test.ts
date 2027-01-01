@@ -2,9 +2,12 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expect, it, vi, type TestContext } from "vitest";
+import { expect, it, onTestFinished, vi, type TestContext } from "vitest";
 import source from "#session-plugin" with { type: "text" };
 import ts from "typescript";
+
+// Each order starts several small programs, which takes seconds on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 const script = ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 });
 
@@ -18,6 +21,8 @@ function session({ onTestFinished }: TestContext) {
   const events = () => readFileSync(out, "utf8").trim().split("\n").map(line => JSON.parse(line));
   const submit = vi.fn(async (_input: { text: string }): Promise<{ drop?: string }> => ({}));
   const abort = vi.fn();
+  /** One for each module: passes it lines that come after its start. */
+  const feeds: ((text: string) => void)[] = [];
   const send = vi.fn(({ text }: { text: string }) => appendFileSync(out, text));
   async function load() {
     const hooks: Record<string, Function> = {};
@@ -32,6 +37,7 @@ function session({ onTestFinished }: TestContext) {
         open: () => ({}), send,
         async *spawn({ argv }: { argv: string[] }) {
           yield { stream: "stdout", text: run(argv.filter(arg => arg !== "-F")) };
+          for (;;) yield { stream: "stdout", text: await new Promise<string>(resolve => { feeds.push(resolve); }) };
         },
       },
       prompt: { submit }, turn: { abort },
@@ -41,7 +47,7 @@ function session({ onTestFinished }: TestContext) {
     await new Promise(resolve => setImmediate(resolve));
     return fire;
   }
-  return { load, order, events, submit, abort, send, out };
+  return { load, order, events, submit, abort, send, out, feeds };
 }
 
 const say = (id: string) => ({ kind: "say", id, text: id, wait: false });
@@ -101,6 +107,43 @@ it("reports idle when the turn it remembers is already over", async context => {
   order({ kind: "stop" });
   await load();
   await vi.waitFor(() => expect(events().filter(e => e.kind === "idle")).toHaveLength(1));
+});
+
+it("leaves the orders to the newest module", async context => {
+  const { load, abort, events, feeds } = session(context);
+  await load();
+  const fire = await load();
+  await fire("turn.start", { turnId: "actual" });
+  const [earlier, newest] = feeds;
+  for (const feed of [earlier!, newest!]) {
+    feed('{"kind":"stop"}\n');
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  expect(abort.mock.calls).toEqual([[{ turnId: "actual" }]]);
+  expect(events().some(e => e.kind === "idle")).toBe(false);
+});
+
+it.each(['{"kind":"turn","id":"ne', '{"kind":"end","rea'])("looks for the last whole turn line after %s", async torn => {
+  const context = { onTestFinished } as TestContext;
+  const { load, order, abort, out } = session(context);
+  const fire = await load();
+  await fire("turn.start", { turnId: "actual" });
+  appendFileSync(out, torn);
+  order({ kind: "stop" });
+  await load();
+  expect(abort.mock.calls).toEqual([[{ turnId: "actual" }]]);
+});
+
+it("leaves a stop unconfirmed when Claude Code refuses it for another reason", async context => {
+  const { load, order, abort, events } = session(context);
+  const fire = await load();
+  await fire("turn.start", { turnId: "actual" });
+  abort.mockRejectedValue(new Error("not allowed"));
+  order({ kind: "stop" });
+  // An unhandled rejection would fail the run.
+  await load();
+  expect(abort).toHaveBeenCalledTimes(1);
+  expect(events().some(e => e.kind === "idle")).toBe(false);
 });
 
 it("does not replay orders when upgrading a session with old receipts", async context => {

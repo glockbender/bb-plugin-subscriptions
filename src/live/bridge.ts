@@ -34,8 +34,10 @@ type Thread = {
   /** Absent after the session's process died. */
   session?: LiveSession;
   providerThreadId: string;
-  /** A message started a turn that Claude has not opened yet. */
-  starting: boolean;
+  /** The number of the message that started a turn Claude has not opened yet. */
+  starting?: number;
+  /** A line was lost since the last turn. It may have opened the next one. */
+  damaged: boolean;
   working: boolean;
   text: string | null;
   tools: Map<string, Shown & { tool: string; input?: Record<string, unknown> }>;
@@ -133,10 +135,17 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     for (const prompt of thread.prompts.values()) prompt.deny();
   }
 
+  function openTurn(threadId: string, thread: Thread) {
+    thread.starting = undefined;
+    thread.damaged = false;
+    thread.working = true;
+    emit(threadId, { kind: "turn.open" });
+  }
+
   function endTurn(threadId: string, thread: Thread, status: "completed" | "failed" | "interrupted", message?: string) {
-    if (!thread.working && !thread.starting) return;
+    if (!thread.working && thread.starting === undefined) return;
     const confirmed = thread.working;
-    thread.starting = false;
+    thread.starting = undefined;
     clearTimeout(thread.timer);
     thread.timer = undefined;
     thread.failure = undefined;
@@ -170,24 +179,23 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
         if (message.file !== undefined) thread.prompts.get(message.file)?.synced?.();
         return;
       case "damaged":
+        thread.damaged = true;
         return emit(threadId, { kind: "provider.warning", summary: "A damaged Claude Code event was skipped", details: "Part of this thread may be missing." });
       case "uncertain": {
         const summary = "The message may not have arrived";
         const details = "Check what Claude did before sending it again.";
-        if (!thread.starting) return emit(threadId, { kind: "provider.warning", summary, details });
+        if (thread.starting !== message.line) return emit(threadId, { kind: "provider.warning", summary, details });
         return endTurn(threadId, thread, "failed", `${summary}. ${details}`);
       }
       case "taken":
         return emit(threadId, { kind: "input.accepted", clientRequestId: message.id as never });
       case "refused":
         // Into a running turn it did not enter, and that turn goes on.
-        if (!thread.starting) return emit(threadId, { kind: "provider.warning", summary: "The message was not sent", details: message.why });
+        if (thread.starting !== message.line) return emit(threadId, { kind: "provider.warning", summary: "The message was not sent", details: message.why });
         return endTurn(threadId, thread, "failed", `The message was not sent: ${message.why}`);
       case "turn":
         if (thread.timer) failTurn(threadId, thread);
-        thread.starting = false;
-        thread.working = true;
-        return emit(threadId, { kind: "turn.open" });
+        return openTurn(threadId, thread);
       case "text":
         if (thread.text !== message.item) closeText(threadId, thread);
         thread.text = message.item;
@@ -217,6 +225,7 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       case "ask":
         return void ask(threadId, thread, message.file);
       case "end":
+        if (thread.starting !== undefined && thread.damaged) openTurn(threadId, thread);
         if (!thread.working || thread.timer) return;
         if (message.reason === "aborted") return endTurn(threadId, thread, "interrupted");
         if (message.reason === "answer") return endTurn(threadId, thread, "completed");
@@ -255,7 +264,7 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       session.answer(file, decision);
     }
     thread.prompts.set(file, prompt);
-    if (thread.timer || (!thread.working && !thread.starting)) return prompt.deny();
+    if (thread.timer || (!thread.working && thread.starting === undefined)) return prompt.deny();
     const { tool_name: tool, tool_input: input, tool_use_id: id } = session.asked(file);
     // Where an organization manages Claude Code, the input of a call that has to ask never comes with the call itself.
     // Elsewhere it does, so the call is in bb before its prompt.
@@ -275,9 +284,9 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     }
     const itemId = match ?? file;
     // When several calls fit, show the prompt on its own. Only the result can name the row by id.
-    const { item, presentation } = match === undefined
-      ? shown(itemId, tool, input, thread.place.cwd)
-      : openTool(threadId, thread, itemId, tool, input);
+    if (match !== undefined) openTool(threadId, thread, itemId, tool, input);
+    // A hook of the person can change the input, and the answer is about the input that will run.
+    const { item, presentation } = shown(itemId, tool, input, thread.place.cwd);
     if (tool === "AskUserQuestion") return answer(await answerTo(threadId, session, input));
     const subject =
       item.type === "command" ? { kind: "command", itemId, command: item.command, cwd: item.cwd, actions: [{ type: "unknown", command: item.command }], sessionGrant: null }
@@ -349,7 +358,7 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
   }
 
   async function connect(threadId: string, place: SessionPlace, resume?: string) {
-    const thread: Thread = threads.get(threadId) ?? { place, providerThreadId: resume ?? "", starting: false, working: false, text: null, tools: new Map(), undecided: new Map(), prompts: new Map(), helpers: new Map(), mayAsk: false, spent: NOTHING, ended: [] };
+    const thread: Thread = threads.get(threadId) ?? { place, providerThreadId: resume ?? "", damaged: false, working: false, text: null, tools: new Map(), undecided: new Map(), prompts: new Map(), helpers: new Map(), mayAsk: false, spent: NOTHING, ended: [] };
     thread.session = await openSession(place, resume, {
       onMessage: (message) => hear(threadId, thread, message),
       onExit: () => {
@@ -394,17 +403,17 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       throw new BridgeError(BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "This thread runs on another subscription than the one chosen now, so the message was not sent.");
     }
     thread.mayAsk = options.permissionEscalation === "ask";
-    thread.session.tell({ kind: "say", id: clientRequestId, text, wait,
+    const line = thread.session.tell({ kind: "say", id: clientRequestId, text, wait,
       ...(options.model !== thread.place.model ? { model: options.model } : {}),
       ...(options.reasoningLevel !== thread.place.effort ? { effort: options.reasoningLevel } : {}),
     });
-    if (!thread.working) thread.starting = true;
+    if (!thread.working) thread.starting ??= line;
     return {};
   }
 
   /** Ends the turn and leaves its commands working. bb learns of the end before the promise settles. */
   async function interrupt(thread: Thread & { session: LiveSession }) {
-    if (!thread.working && !thread.starting) return;
+    if (!thread.working && thread.starting === undefined) return;
     await new Promise<void>((resolve, reject) => {
       const failed = () => reject(new BridgeError(BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT, "Claude did not stop or could not confirm it"));
       const timer = setTimeout(failed, STOP_MS);

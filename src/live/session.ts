@@ -55,7 +55,8 @@ export type LiveSession = {
   id: string;
   /** Of the Claude Code that runs the session. */
   version: string;
-  tell(order: SessionOrder): void;
+  /** Returns the number of the order, which its receipt names as `line`. */
+  tell(order: SessionOrder): number;
   asked(file: string): Ask;
   answer(file: string, decision: { behavior: "allow"; updatedInput?: object } | { behavior: "deny"; message: string }): void;
   /** Ends the process; the conversation stays and can be continued. */
@@ -328,6 +329,7 @@ export async function openSession(
         appendFileSync(at(id, "in"), `${JSON.stringify(order)}\n`);
         orders++;
         if (order.kind === "say") pending.add(orders);
+        return orders;
       },
       asked: (file) => JSON.parse(readFileSync(at(id, path.basename(file)), "utf8")),
       answer: (file, decision) => {

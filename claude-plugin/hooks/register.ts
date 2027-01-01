@@ -47,25 +47,26 @@ async function connect($: EngineInterface) {
         if [ -s out ]; then wc -l < in > base; else echo 0 > base; fi
       fi
       if [ -n "$(tail -c 1 out)" ]; then echo >> out; fi
+      echo $(($(cat owner 2>/dev/null || echo 0) + 1)) > owner
       n=$(cat base)
       while [ -f "order.$((n+1))" ]; do n=$((n+1)); done
-      echo "$n"
-      grep -E '^[{]"kind":"(turn|end)"' out | tail -n 1`,
+      echo "$n"; cat owner
+      grep -E '^[{]"kind":"(turn","id|end","reason)":"[^"]*"[}]$' out | tail -n 1`,
     folder,
   ]);
-  const [count, last] = stdout.trim().split("\n");
+  const [count, owner, last] = stdout.trim().split("\n");
   const through = Number(count);
-  if (!Number.isSafeInteger(through) || !count) throw new Error("Could not read the orders already handled");
+  if (!Number.isSafeInteger(through) || !count || !owner) throw new Error("Could not read the orders already handled");
   // bb reads the same lines, so the two cannot disagree on whether a turn runs.
   const turn = last && JSON.parse(last);
   knownIdle = turn?.kind !== "turn";
   running = knownIdle ? undefined : turn.id;
   out = (await $.process.open({ argv: ["/bin/sh", "-c", 'exec cat >> "$0"', `${folder}/out`] })).token;
   await tell($, { kind: "ready", pid: Number(env.CLAUDE_PID), version: (await $.session.version()).version, through });
-  void listen($, `${folder}/in`, through + 1);
+  void listen($, `${folder}/in`, through + 1, owner);
 }
 
-async function listen($: EngineInterface, file: string, from: number) {
+async function listen($: EngineInterface, file: string, from: number, owner: string) {
   let rest = "";
   for await (const { stream, text } of $.process.spawn({ argv: ["tail", "-n", `+${from}`, "-F", file] })) {
     if (stream !== "stdout") continue;
@@ -73,12 +74,20 @@ async function listen($: EngineInterface, file: string, from: number) {
     rest = lines.pop()!;
     for (const text of lines) {
       const line = from++;
-      // Claim before submitting, even if an old listener is still winding down.
-      const { stdout } = await $.process.run(["/bin/sh", "-c", 'set -C; : > "$0" && echo claimed', `${folder}/order.${line}`]);
+      // The listener of an earlier module can outlive a reload, and it does not know of the turns since.
+      // The claim comes before the order is carried out, so that no order is carried out twice.
+      const { stdout } = await $.process.run([
+        "/bin/sh", "-c",
+        `cd "$0" && [ "$(cat owner)" = "$1" ] || { echo retired; exit; }
+          (set -C; : > "order.$2") 2>/dev/null && echo claimed; true`,
+        folder, owner, String(line),
+      ]);
+      if (stdout.trim() === "retired") return;
       if (stdout.trim() !== "claimed") continue;
       const order = JSON.parse(text);
       if (order.kind === "sync") await tell($, { kind: "got", line, file: order.file });
-      void obey($, order, line);
+      // bb reports an order that nobody confirms.
+      void obey($, order, line).catch(() => {});
     }
   }
 }
