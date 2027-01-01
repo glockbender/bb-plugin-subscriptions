@@ -69,7 +69,7 @@ export async function liveWorld(answer: (request: ApiRequest) => Reply, { truste
       },
     });
   let bridge = start();
-  const options = (more: object = {}) => ({ model: "haiku", envVars, ...FULL, ...more });
+  const options = (more: object = {}) => ({ model: "haiku", envVars, ...ASK, ...more });
   const sendLine = (line: string) => bridge.handleLine(line);
   const send = (message: object) => sendLine(JSON.stringify({ jsonrpc: "2.0", ...message }));
   const request = async (method: string, params: object) => {
@@ -108,6 +108,8 @@ export async function liveWorld(answer: (request: ApiRequest) => Reply, { truste
     stop: (providerThreadId: string, intent: "interrupt" | "release" = "interrupt", threadId = "one") =>
       request("thread/stop", { threadId, providerThreadId, intent, activeTurnId: intent === "interrupt" ? "current" : null }),
     pid: async () => (JSON.parse(await world.claude("agents", "--json", "--all")) as { pid?: number }[]).map((agent) => agent.pid),
+    /** The permission prompt that bb was asked to show. */
+    prompt: (count = 1) => until(`permission prompt ${count}`, () => messages.filter((m) => m.method === "interaction/request")[count - 1]),
     /** bb quits and starts again: a new bridge over the same files. */
     restart: () => { bridge.close(); messages = []; taken = 0; bridge = start(); },
     claude: (...args: string[]) =>

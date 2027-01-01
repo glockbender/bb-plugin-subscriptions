@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { experimental_buildProviderCliEnv as cliEnv } from "@get-bb/plugin-sdk/provider-bridge";
@@ -14,9 +14,14 @@ export type SessionMessage =
   | { kind: "taken"; id: string }
   | { kind: "turn" }
   | { kind: "text"; item: string; text: string }
-  | { kind: "tool"; id: string; tool: string; input: Record<string, unknown> }
+  /** Without `input` when the call is not allowed yet: an `ask` or a refusal follows. */
+  | { kind: "tool"; id: string; tool: string; input?: Record<string, unknown> }
   | { kind: "toolEnd"; id: string; failed: boolean; text: string }
+  | { kind: "ask"; file: string }
   | { kind: "end"; reason: "answer" | "aborted" | "refusal" | "error" };
+
+/** A permission prompt of Claude Code, as its PermissionRequest hook receives it. */
+export type Ask = { tool_name: string; tool_input: Record<string, unknown> };
 
 /** What bb says to it. */
 export type SessionOrder =
@@ -24,13 +29,15 @@ export type SessionOrder =
   | { kind: "stop" }
   | { kind: "ping" };
 
-export type SessionPlace = { dataDir: string; cwd: string; model?: string; envVars?: Record<string, string> };
+export type SessionPlace = { dataDir: string; cwd: string; full: boolean; model?: string; envVars?: Record<string, string> };
 
 export type LiveSession = {
   id: string;
   /** Whether Claude was in the middle of a turn when bb came back to the session. */
   working: boolean;
   tell(order: SessionOrder): void;
+  asked(file: string): Ask;
+  answer(file: string, decision: { behavior: "allow" } | { behavior: "deny"; message: string }): void;
   /** Ends the process; the conversation stays and can be continued. */
   stop(): Promise<void>;
   /** The same for a bridge that is about to exit and cannot wait. */
@@ -103,7 +110,7 @@ export async function openSession(
     }
     const said = await claude(
       id === undefined
-        ? ["--bg", "--plugin-dir", plugin, ...(place.model ? ["--model", place.model] : []), "--permission-mode", "acceptEdits"]
+        ? ["--bg", "--plugin-dir", plugin, ...(place.model ? ["--model", place.model] : []), "--permission-mode", place.full ? "bypassPermissions" : "acceptEdits"]
         : ["--bg", "--resume", id],
       place.cwd,
       env,
@@ -169,6 +176,12 @@ export async function openSession(
       id,
       working: offset > 0 && heard(id).filter(({ kind }) => kind === "turn" || kind === "end").at(-1)?.kind === "turn",
       tell: (order) => appendFileSync(at(id, "in"), `${JSON.stringify(order)}\n`),
+      asked: (file) => JSON.parse(readFileSync(at(id, path.basename(file)), "utf8")),
+      answer: (file, decision) => {
+        const answer = at(id, `${path.basename(file)}.answer`);
+        writeFileSync(`${answer}.part`, JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision } }));
+        renameSync(`${answer}.part`, answer);
+      },
       stop: async () => {
         detach();
         await end(id);

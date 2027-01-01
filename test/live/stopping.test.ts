@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Reply } from "./fake-anthropic.js";
-import { go, sentences, waiting, type World } from "./helpers.js";
+import { go, started, sentences, waiting, type World } from "./helpers.js";
 import { door, liveWorld, until } from "./world.js";
 
 let world: World;
@@ -30,7 +30,7 @@ describe("stopping", () => {
       sentences(request).includes("task-notification") ? { text: ["It ended"] } : waiting("touch ended; echo finished"));
     const thread = await world.start();
     await world.say(thread, "run it");
-    await until("the command", () => world.kinds("item.open")[0]);
+    await started(world);
     await world.stop(thread);
     expect(world.kinds("turn.boundary")).toMatchObject([{ status: "interrupted" }]);
     expect(existsSync(world.at("work/ended"))).toBe(false);
