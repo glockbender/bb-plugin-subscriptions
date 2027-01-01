@@ -69,6 +69,7 @@ Code plugin inside it ([claude-plugin](claude-plugin)).
   and Claude answers by itself when they end. A helper goes on using up the limit.
 - Each helper stands in bb's list of background agents above the message box and can be
   stopped there. That costs no request: Claude learns of it with your next message.
+  One that is at work when bb quits goes on when the thread is opened again.
 - Permission prompts and questions appear in bb. With full access Claude Code runs
   in its `bypassPermissions` mode, which you have to have accepted once in Claude
   Code. Deny rules hold in every mode.
