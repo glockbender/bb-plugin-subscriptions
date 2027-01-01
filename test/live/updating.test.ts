@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, cpSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import checked from "../../src/live/checked.json" with { type: "json" };
@@ -13,30 +13,31 @@ afterEach(() => world.dispose());
 const versionOf = (program: string) => execFileSync(program, ["--version"], { encoding: "utf8" }).split(" ")[0]!;
 const askedBy = () => world.api.requests.map(({ headers }) => /claude-cli\/(\S+)/.exec(String(headers["user-agent"]))?.[1]);
 
-/** An older Claude Code in a folder of its own, so that the test can delete it as the desktop app does. */
-function older(program: string): { program: string; remove(): void } {
+/** Updates the desktop app in the home folder of the test: the new version comes, the old one is deleted. */
+function updateApp(program: string) {
+  const versions = world.at("home/Library/Application Support/Claude/claude-code");
+  rmSync(versions, { recursive: true, force: true });
+  const build = path.join(versions, versionOf(program), "0a1b");
   const real = realpathSync(program);
-  const bundle = /^.*\.app(?=\/Contents\/)/.exec(real)?.[0];
-  const copy = world.at(bundle === undefined ? "older" : "older.app");
-  execFileSync("cp", ["-R", ...(process.platform === "darwin" ? ["-c"] : []), bundle ?? real, copy]);
-  return { program: bundle === undefined ? copy : copy + real.slice(bundle.length), remove: () => rmSync(copy, { recursive: true }) };
+  const bundle = /^.*\.app(?=\/Contents\/MacOS\/claude$)/.exec(real)?.[0];
+  const to = path.join(build, bundle === undefined ? "claude.app/Contents/MacOS/claude" : "claude.app");
+  cpSync(bundle ?? real, to, { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE });
+  writeFileSync(path.join(build, ".verified"), "");
 }
+const inApp = { app: true };
 
 // Names the program of an older version.
 const before = process.env.CLAUDE_BEFORE;
-describe.skipIf(!before)("Claude Code is updated under a thread", () => {
+describe.skipIf(!before)("the desktop app updates Claude Code under a thread", () => {
   it("the thread goes on in the new version with its history, mode and forbidden tools", async () => {
-    world = await liveWorld((request) => ({ text: [request.text.includes("remember") ? "I will" : "Blue"] }));
-    const now = versionOf(world.at("bin/claude"));
-    const old = older(before!);
-    const then = versionOf(old.program);
+    world = await liveWorld((request) => ({ text: [request.text.includes("remember") ? "I will" : "Blue"] }), inApp);
+    const [then, now] = [versionOf(before!), versionOf(program)];
     expect(then, "CLAUDE_BEFORE has to be another version").not.toBe(now);
-    world.use(old.program);
+    updateApp(before!);
     const thread = await world.start("one", { disallowedTools: ["Write"] });
     await world.say(thread, "remember blue");
     await world.boundary();
-    old.remove();
-    world.use(program);
+    updateApp(program);
     world.restart();
     expect(await world.resume(thread)).toBe(thread);
     await world.say(thread, "which colour?");
@@ -49,14 +50,12 @@ describe.skipIf(!before)("Claude Code is updated under a thread", () => {
 
   it("a thread that works meanwhile is not disturbed by one that starts in the new version", async () => {
     world = await liveWorld((request): Reply =>
-      request.text.includes("slowly") && request.results.length === 0 ? waiting() : { text: ["Done"] });
-    const old = older(before!);
-    world.use(old.program);
+      request.text.includes("slowly") && request.results.length === 0 ? waiting() : { text: ["Done"] }, inApp);
+    updateApp(before!);
     const one = await world.start();
     await world.say(one, "slowly");
     await started(world);
-    old.remove();
-    world.use(program);
+    updateApp(program);
     const two = await world.start("two");
     await world.say(two, "hello", { threadId: "two" });
     expect(await world.boundary(1, "two")).toMatchObject({ status: "completed" });
