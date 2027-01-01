@@ -88,10 +88,19 @@ function installPlugin(dataDir: string): string {
   return root;
 }
 
+const quoted = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
+
+/** Claude Code says to run `claude`, but that would trust the folder on the default subscription and not on this one. */
+function explained(error: string, cwd: string, env: NodeJS.ProcessEnv): string {
+  if (!/not trusted/i.test(error)) return error;
+  const profile = env.CLAUDE_CONFIG_DIR ? `CLAUDE_CONFIG_DIR=${quoted(env.CLAUDE_CONFIG_DIR)} ` : "";
+  return `Claude Code does not trust this folder on the thread's subscription yet. Run this in a terminal, accept the trust prompt, quit and send the message again:\ncd ${quoted(cwd)} && ${profile}claude`;
+}
+
 const run = (program: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) =>
   new Promise<string>((resolve, reject) =>
     execFile(program, args, { cwd, env, timeout: START_MS }, (error, stdout, stderr) =>
-      error ? reject(new Error((stderr || stdout || error.message).trim())) : resolve(stdout)));
+      error ? reject(new Error(explained((stderr || stdout || error.message).trim(), cwd, env))) : resolve(stdout)));
 
 const parse = (text: string): SessionMessage[] => text.split("\n").slice(0, -1).map((line) => JSON.parse(line));
 
