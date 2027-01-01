@@ -1,6 +1,5 @@
-import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { copyFile, cp, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, open, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { isFile, isFolder, sameFolder } from "./paths.js";
 
@@ -55,31 +54,42 @@ async function holdsMore(folder: string, other: string): Promise<boolean> {
  * Copies a session, with its subagents and stored tool results, from one profile
  * folder to another. The original stays where it is.
  */
-export async function copyHistory(from: string, to: string, id: string): Promise<void> {
+export async function copyHistory(
+  from: string, to: string, id: string, beforeInstall: () => Promise<void> = async () => {},
+): Promise<void> {
   // The id becomes part of a path.
   if (!SESSION_ID.test(id)) throw new HistoryError("This thread has no Claude session to move.");
   const source = await sessionFile(from, id);
   if (source === null) throw new HistoryError(`The history of this thread is not in ${from}.`);
   const folder = path.join(to, "projects", path.basename(path.dirname(source)));
-  await mkdir(folder, { recursive: true, mode: 0o700 });
   // Two profiles may share their history through a link.
-  if (await sameFolder(path.dirname(source), folder)) return;
+  if (await sameFolder(path.dirname(source), folder)) return beforeInstall();
 
   const target = path.join(folder, `${id}.jsonl`);
-  const temporary = `${target}.${randomUUID()}.moving`;
   const extras = path.join(path.dirname(source), id);
   const extrasTarget = path.join(folder, id);
-  const extrasTemporary = `${extrasTarget}.${randomUUID()}.moving`;
   const kept = `before-move-${Date.now()}`;
   const before = await stat(source);
+  // Even a temporary copy in the destination would disclose the conversation.
+  const stage = await mkdtemp(path.join(path.dirname(source), ".moving-"));
+  let local = stage;
   try {
-    await copyFile(source, temporary, constants.COPYFILE_EXCL);
+    await copyFile(source, path.join(stage, "history"), constants.COPYFILE_EXCL);
     const hasExtras = await isFolder(extras);
-    if (hasExtras) await cp(extras, extrasTemporary, { recursive: true });
+    if (hasExtras) await cp(extras, path.join(stage, "extras"), { recursive: true });
     const after = await stat(source);
     if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
       throw new HistoryError("The thread is still writing its history. Try again when it is idle.");
     }
+    await beforeInstall();
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    if ((await stat(folder)).dev !== before.dev) {
+      // rename cannot cross filesystems.
+      local = await mkdtemp(path.join(folder, ".moving-"));
+      await cp(stage, local, { recursive: true });
+    }
+    const temporary = path.join(local, "history");
+    const extrasTemporary = path.join(local, "extras");
     if (hasExtras) {
       if (await isFolder(extrasTarget)) {
         if (await holdsMore(extrasTarget, extrasTemporary)) {
@@ -94,7 +104,7 @@ export async function copyHistory(from: string, to: string, id: string): Promise
     }
     await rename(temporary, target);
   } finally {
-    await rm(temporary, { force: true });
-    await rm(extrasTemporary, { recursive: true, force: true });
+    if (local !== stage) await rm(local, { recursive: true, force: true });
+    await rm(stage, { recursive: true, force: true });
   }
 }

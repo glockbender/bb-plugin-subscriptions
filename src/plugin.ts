@@ -6,7 +6,8 @@ import { CLAUDE_PROGRAM, desktopClaude, desktopCodex } from "./program.js";
 import { CHANGED, clientOf, LIVE_CLAUDE, rpcContract, type State } from "./contract.js";
 import { folderRefusal, hasFolderRules } from "./folders.js";
 import { copyHistory, HistoryError } from "./history.js";
-import { absence, sameFolder } from "./paths.js";
+import { codexLogin } from "./login.js";
+import { absence, resolved, sameFolder } from "./paths.js";
 import { cachedQuota, type ReadQuota } from "./quota.js";
 
 type Kind = "folder" | "quota";
@@ -16,6 +17,8 @@ type ThreadRecord = {
   client: Client;
   /** Where the thread's history is. A file edited later must not lead it elsewhere. */
   folder: string;
+  /** Older records only saved the folder. Empty selects the client's default sign-in. */
+  profile?: string;
   /** Set once an agent may have written history there. */
   locked: boolean;
   /** The history began on another account, and the user agreed to continue it here. */
@@ -74,6 +77,9 @@ const STARTING_MILLISECONDS = 60_000;
 export function setup(bb: BbPluginApi, { environ, home, applications, readQuota }: Dependencies): void {
   const kv = bb.storage.kv;
   const quotas = cachedQuota(readQuota, (message) => bb.log.warn(message));
+  const login = codexLogin(applications, home, environ.PATH);
+  const keyRefusal = (name: string) => `${name} uses an API key. Sign in to Codex with ChatGPT.`;
+  const unverified = "Could not verify the Codex sign-in. API charges may apply.";
   const settings = bb.settings.define({
     folderLimit: {
       type: "select",
@@ -146,10 +152,12 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
   /** The record to build on: the current one, if it is still for the checked subscription. */
   function stillFor(checked: ThreadRecord, current: ThreadRecord | null): ThreadRecord {
     if (current === null || current.client !== checked.client) return checked;
-    if (current.subscription !== checked.subscription) {
+    if (current.subscription !== checked.subscription ||
+        (current.profile !== undefined &&
+          (current.profile !== checked.profile || current.folder !== checked.folder))) {
       throw new Refusal("The subscription changed during the check. Send the message again.");
     }
-    return current;
+    return { ...current, profile: checked.profile, folder: checked.folder };
   }
 
   async function setRefusal(threadId: string, text: string | null): Promise<void> {
@@ -160,10 +168,11 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
     bb.realtime.publish(CHANGED, { threadId });
   }
 
-  const newRecord = (subscription: Subscription): ThreadRecord => ({
+  const newRecord = async (subscription: Subscription): Promise<ThreadRecord> => ({
     subscription: subscription.name,
     client: subscription.client,
-    folder: folderOf(subscription, home),
+    folder: await resolved(folderOf(subscription, home)),
+    profile: subscription.profile,
     locked: false,
     moved: false,
     ignored: [],
@@ -175,9 +184,9 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
    * bb asks for the environment before it shows the thread as active, and for an
    * edit some time before. Until then only the plugin knows that a turn begins.
    */
-  const admitted = new Map<string, number>();
+  const admitted = new Map<string, { at: number; first: boolean }>();
   const isStarting = (threadId: string) =>
-    Date.now() - (admitted.get(threadId) ?? -Infinity) < STARTING_MILLISECONDS;
+    Date.now() - (admitted.get(threadId)?.at ?? -Infinity) < STARTING_MILLISECONDS;
 
   /** The Claude or Codex session bb would continue; after "clear context" it begins a new one. */
   async function sessionOf(threadId: string): Promise<{ id: string | null; cleared: boolean }> {
@@ -209,8 +218,11 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
   ): Promise<ThreadRecord | null> {
     const own = await kv.get<ThreadRecord>(threadKey(thread.id));
     if (own !== undefined && own !== null && own.client === client) {
-      const isFree = own.locked && !isStarting(thread.id) && (await sessionOf(thread.id)).cleared;
-      return isFree ? { ...own, locked: false, moved: false } : own;
+      if (isStarting(thread.id)) return own;
+      const session = await sessionOf(thread.id);
+      if (session.cleared) return { ...own, locked: false, moved: false };
+      // An identity can arrive after bb reports a failed start.
+      return session.id === null ? own : { ...own, locked: true };
     }
     // A fork continues the history of its source, which lies in that folder.
     if (thread.sourceThreadId !== null) {
@@ -253,7 +265,12 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
       );
     }
     const folder = folderOf(found, home);
-    if (!(await sameFolder(folder, record.folder))) {
+    const destination = await resolved(folder);
+    // Resolving both paths again would follow a replacement link twice.
+    const unchanged = record.profile === undefined
+      ? await sameFolder(folder, record.folder)
+      : record.profile === found.profile && record.folder === destination;
+    if (!unchanged) {
       throw new Refusal(
         `The profile folder of ${found.name} changed after this thread chose it, ` +
           "and the thread's history is in the old one.",
@@ -261,6 +278,11 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
     }
     const missing = await absence(folder);
     if (missing) throw new Refusal(`The profile folder of ${found.name} ${missing}.`);
+    if (record.profile === undefined) {
+      // The first successful check is the earliest we can pin a legacy sign-in.
+      record.profile = found.profile;
+      record.folder = destination;
+    }
     return found;
   }
 
@@ -345,6 +367,15 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
     return open;
   }
 
+  async function turnIssues(subscription: Subscription, places: string[], wait: number) {
+    const [issues, method] = await Promise.all([
+      issuesOf(subscription, places, wait),
+      subscription.client === "codex" ? login(folderOf(subscription, home)) : null,
+    ]);
+    if (method === "key") throw new Refusal(keyRefusal(subscription.name));
+    return issues;
+  }
+
   const describe = (error: unknown, outcome = "so the message was not sent") => {
     if (error instanceof Refusal || error instanceof HistoryError) return error.message;
     bb.log.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
@@ -364,7 +395,7 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
       const found = await unanswered(
         ctx.thread.id,
         record!,
-        await issuesOf(subscription, places, QUOTA_WAIT_MILLISECONDS),
+        await turnIssues(subscription, places, QUOTA_WAIT_MILLISECONDS),
       );
       const open = await change(ctx.thread.id, async (current) => {
         const now = stillFor(record!, current);
@@ -412,13 +443,14 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
     const open = await unanswered(
       thread.id,
       record!,
-      await issuesOf(subscription, places, ENVIRONMENT_QUOTA_WAIT_MILLISECONDS),
+      await turnIssues(subscription, places, ENVIRONMENT_QUOTA_WAIT_MILLISECONDS),
     );
     const { unseen, moved } = await change(thread.id, async (current) => {
       // The turn was already refused for time; it must leave no trace of having run.
       if (expired()) return { next: null, result: { unseen: [], moved: false } };
       const now = stillFor(record!, current);
-      // A turn that comes this far with a warning on screen was sent with "Send now".
+      // bb cannot distinguish "Send now" from an edit or compaction. Consume
+      // the held warning once. Only ignoreWarning can remember an answer.
       const seen = now.refused ? [] : now.warning.map(({ kind }) => kind);
       const unseen = open.filter(
         ({ kind }) => !seen.includes(kind) && !now.ignored.includes(kind),
@@ -426,12 +458,13 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
       if (unseen.length > 0) {
         return { next: { ...now, warning: open, refused: true }, result: { unseen, moved: false } };
       }
-      const ignored = [...new Set([...now.ignored, ...open.map(({ kind }) => kind)])];
       // A session that begins after "clear context" belongs to this account.
       const moved = now.moved === true && !(await sessionOf(thread.id)).cleared;
-      admitted.set(thread.id, Date.now());
+      // Repeated requests for the environment can belong to the same start.
+      const first = admitted.get(thread.id)?.first ?? !record!.locked;
+      admitted.set(thread.id, { at: Date.now(), first });
       return {
-        next: { ...now, locked: true, moved, ignored, warning: [] },
+        next: { ...now, locked: true, moved, warning: [] },
         result: { unseen: [], moved },
       };
     });
@@ -464,11 +497,13 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
     try {
       requireThisMachine(hostId, await primaryHost());
       for (const subscription of await book(client)) {
-        if ((await absence(folderOf(subscription, home))) !== "") continue;
+        const folder = folderOf(subscription, home);
+        if ((await absence(folder)) !== "") continue;
+        const blocked = client === "codex" && await login(folder) === "key";
         return [{
           name: PROFILE_VARIABLE[client],
-          value: subscription.profile,
-          reason: `bb asks about the client on the first subscription, ${subscription.name}`,
+          value: blocked ? NO_SIGN_IN : subscription.profile,
+          reason: blocked ? keyRefusal(subscription.name) : `bb asks about the client on the first subscription, ${subscription.name}`,
           recordValue: true,
         }];
       }
@@ -517,11 +552,6 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
         describe(failure);
       }
     }
-    const blank = (name: string) => ({
-      name,
-      value: "",
-      reason: "A key in the environment would bill the API instead of the subscription",
-    });
     return [
       {
         name: PROFILE_VARIABLE[client],
@@ -529,10 +559,6 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
         reason,
         recordValue: true,
       },
-      ...(client === "claude"
-        ? ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
-        : ["CODEX_API_KEY"]
-      ).map(blank),
       ...(moved
         ? [{
             // Without it Claude Code refuses to continue a session of another account.
@@ -550,10 +576,18 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
     [LIVE_CLAUDE, "claude"],
     ["codex", "codex"],
   ] as const) {
+    const keys = client === "claude"
+      ? ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+      : ["CODEX_API_KEY", "OPENAI_API_KEY"];
     bb.providers.experimental_contributeEnv(providerId, async (ctx) => {
       const environment = await environmentFor(client, ctx);
-      // Empty: the thread is on another machine, or bb may not ask.
-      return environment.length === 0 ? [] : [...environment, ...desktopProgram(providerId)];
+      return [
+        ...environment,
+        ...keys.map((name) => ({
+          name, value: "", reason: "A key in the environment could bill the API instead of the subscription",
+        })),
+        ...(environment.length === 0 ? [] : desktopProgram(providerId)),
+      ];
     });
   }
 
@@ -601,7 +635,7 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
     if (name === source.name) throw new Refusal(`The thread already runs on ${name}.`);
     const target = all.find((subscription) => subscription.name === name);
     if (target === undefined) throw new Refusal(`There is no subscription ${name}.`);
-    const next = { ...newRecord(target), locked: true, moved: true };
+    const next = { ...await newRecord(target), locked: true, moved: true };
     await subscriptionOf(next, "claude", all);
 
     const primary = await primaryHost();
@@ -619,16 +653,25 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
     }
     // Inside the thread's turn: the second check of a new message waits for it, and
     // then sees another subscription and refuses.
-    await change(threadId, async (current) => {
-      if (stillFor(record!, current).folder !== record!.folder) {
-        throw new Refusal("The subscription changed meanwhile. Try again.");
-      }
-      await requireIdle(threadId);
-      await copyHistory(record!.folder, next.folder, session);
-      // What a turn that began meanwhile writes would be missing in the copy.
-      await requireIdle(threadId);
-      return { next, result: null };
-    });
+    let installing = false;
+    try {
+      await change(threadId, async (current) => {
+        stillFor(record!, current);
+        await requireIdle(threadId);
+        await copyHistory(record!.folder, next.folder, session, async () => {
+          await requireIdle(threadId);
+          installing = true;
+        });
+        return { next, result: null };
+      });
+    } catch (error) {
+      if (!installing) throw error;
+      describe(error);
+      throw new Refusal(
+        `The move could not be confirmed. Some or all of the history may be in ${name} (${next.folder}). ` +
+        `The original is still in ${source.name}. Check the selected subscription before sending again.`,
+      );
+    }
     try {
       await setRefusal(threadId, null);
       await bb.experimental_hooks.recheck("message.dispatch");
@@ -658,23 +701,29 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
       const hard = { folder: await isHard("folder"), quota: await isHard("quota") };
       const subscriptions = await Promise.all(
         all.map(async (subscription) => {
-          const issues = details
-            ? await issuesOf(subscription, places, DETAILS_WAIT_MILLISECONDS)
-            : [];
+          const chosen = subscription.name === record?.subscription;
+          const [issues, method] = await Promise.all([
+            details ? issuesOf(subscription, places, DETAILS_WAIT_MILLISECONDS) : [],
+            client === "codex" && (details || chosen) ? login(folderOf(subscription, home)) : null,
+          ]);
+          if (chosen && method === "unknown") state.loginWarning = unverified;
+          const problems = issues.map(({ text }) => text);
+          if (method === "key") problems.push(keyRefusal(subscription.name));
+          if (method === "unknown") problems.push(unverified);
           const quota = quotas.peek(subscription.name);
           return {
             name: subscription.name,
             purpose: subscription.purpose,
             left: quota?.left ?? null,
             resetsAt: quota?.resetsAt ?? null,
-            problems: issues.map(({ text }) => text),
+            problems,
             folderRules: hasFolderRules(subscription),
-            selectable: !issues.some(({ kind }) => hard[kind]),
+            selectable: method !== "key" && !issues.some(({ kind }) => hard[kind]),
           };
         }),
       );
       return {
-        fatal: null,
+        ...state,
         subscriptions,
         chosen: record?.subscription ?? null,
         locked: record?.locked ?? false,
@@ -705,7 +754,7 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
               (providerId === "claude-code" ? "Move it instead." : "Start a new thread to use another one."),
           );
         }
-        return { next: newRecord(subscription), result: null };
+        return { next: await newRecord(subscription), result: null };
       });
       await setRefusal(threadId, null);
       bb.experimental_hooks.recheck("message.dispatch");
@@ -735,9 +784,20 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
     },
   });
 
-  for (const event of ["thread.idle", "thread.failed"] as const) {
-    bb.events.on(event, ({ thread }) => void admitted.delete(thread.id));
-  }
+  bb.events.on("thread.idle", ({ thread }) => void admitted.delete(thread.id));
+
+  bb.events.on("thread.failed", async ({ thread }) => {
+    const start = admitted.get(thread.id);
+    admitted.delete(thread.id);
+    // Forks already have their source's history before their first identity.
+    if (!start?.first || thread.sourceThreadId !== null) return;
+    await change(thread.id, async (current) => {
+      if (!current?.locked || current.moved || isStarting(thread.id) || await hasRun(thread.id)) {
+        return { next: null, result: null };
+      }
+      return { next: { ...current, locked: false }, result: null };
+    });
+  });
 
   bb.events.on("thread.deleted", async ({ thread }) => {
     // The record stays: a fork that has not run yet still needs it.

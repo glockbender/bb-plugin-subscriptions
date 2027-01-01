@@ -21,15 +21,15 @@ export function words(text: string): string[] {
 }
 
 const escapeRegExp = (text: string) =>
-  text.replace(/[\\^$.*+?()[\]{}|/-]/g, "\\$&");
+  text.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
 
 /** The body of a `[...]` pattern as a character class, split into ranges as fnmatch does. */
 function characterClass(body: string): string {
-  const negated = body.startsWith("!");
-  const inner = negated ? body.slice(1) : body;
-  const chunks: string[] = [];
+  // Python indexes and orders ranges by code point, including above U+FFFF.
+  const inner = [...body];
+  const chunks: string[][] = [];
   let start = 0;
-  let from = 1;
+  let from = body.startsWith("!") ? 2 : 1;
   for (;;) {
     const dash = inner.indexOf("-", from);
     if (dash < 0) break;
@@ -38,20 +38,20 @@ function characterClass(body: string): string {
     from = dash + 3;
   }
   const last = inner.slice(start);
-  if (last !== "" || chunks.length === 0) chunks.push(last);
-  else chunks[chunks.length - 1] += "-";
+  if (last.length > 0 || chunks.length === 0) chunks.push(last);
+  else chunks[chunks.length - 1]!.push("-");
   // A range that runs backwards, such as z-a, matches nothing.
   for (let k = chunks.length - 1; k > 0; k -= 1) {
     const before = chunks[k - 1]!;
     const after = chunks[k]!;
-    if (before.slice(-1) > after.slice(0, 1)) {
-      chunks[k - 1] = before.slice(0, -1) + after.slice(1);
+    if (before.at(-1)!.codePointAt(0)! > after[0]!.codePointAt(0)!) {
+      chunks[k - 1] = before.slice(0, -1).concat(after.slice(1));
       chunks.splice(k, 1);
     }
   }
-  const members = chunks.map(escapeRegExp).join("-");
-  if (members === "") return negated ? "[^]" : "(?!)";
-  return `[${negated ? "^" : ""}${members}]`;
+  const members = chunks.map((chunk) => escapeRegExp(chunk.join("")).replaceAll("-", "\\-")).join("-");
+  if (members === "") return "(?!)";
+  return `[${members.replace(/^!/, "^")}]`;
 }
 
 /** `fnmatch.fnmatchcase` */
@@ -75,5 +75,5 @@ export function fnmatchcase(name: string, pattern: string): boolean {
       }
     } else source += escapeRegExp(char);
   }
-  return new RegExp(`^(?:${source})$`).test(name);
+  return new RegExp(`^(?:${source})$`, "u").test(name);
 }

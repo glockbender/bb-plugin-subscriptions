@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { BookError, loadBook } from "../src/book.js";
 import { folderRefusal } from "../src/folders.js";
+import { fnmatchcase } from "../src/python-text.js";
 import { cachedQuota, lowest, parseLimits } from "../src/quota.js";
 import { makeWorld } from "./world.js";
 
@@ -12,6 +13,17 @@ beforeAll(() => {
   world = makeWorld();
 });
 afterAll(() => world.dispose());
+
+it.each(["?", "[😀]", "[😀-🙏]", "[!😃]", "[\ue000-😀]"])("matches one Unicode character with %s", (pattern) => {
+  expect(fnmatchcase("😀", pattern)).toBe(true);
+  expect(fnmatchcase("😀a", pattern)).toBe(false);
+  expect(fnmatchcase("😀", "[😀-\ue000]")).toBe(false);
+  expect(fnmatchcase("😀", "[🙏-😀]")).toBe(false);
+});
+
+it("uses the negation left after Python drops a backwards Unicode range", () => {
+  expect(fnmatchcase("a", "[😀--!]")).toBe(true);
+});
 
 async function read(rules: string) {
   const file = world.at("subscriptions.ini");

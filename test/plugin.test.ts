@@ -1,12 +1,12 @@
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   createFakePluginHost, makeMessageDispatchHookContext, makeThreadResponse,
 } from "@get-bb/plugin-sdk/testing";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { State } from "../src/contract.js";
 import { NO_SIGN_IN, setup } from "../src/plugin.js";
 import type { Quota } from "../src/quota.js";
@@ -176,7 +176,7 @@ describe("choosing", () => {
     await choose("third", null, "codex");
     expect(await dispatch("t")).toEqual({ action: "proceed" });
     expect(await environment("t", "here", "codex")).toEqual({
-      CODEX_HOME: world.at(".codex-a"), CODEX_API_KEY: "",
+      CODEX_HOME: world.at(".codex-a"), CODEX_API_KEY: "", OPENAI_API_KEY: "",
     });
   });
 
@@ -237,13 +237,54 @@ describe("choosing", () => {
     expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: "" });
   });
 
-  it("answers questions about the client itself on the first subscription that is there", async () => {
-    expect(await environment(null)).toEqual({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
+  it.each([false, true])("locks the exact sign-in even in the default folder (explicit: %s)", async (explicit) => {
+    mkdirSync(world.at(".claude"));
+    const settings = (named: boolean) => writeSettings(
+      "[subscription plain]\nclient = claude\n" + (named ? "profile = ~/.claude\n" : ""),
+    );
+    settings(explicit);
+    thread("t");
+    await choose("plain");
+    expect((await environment("t")).CLAUDE_CONFIG_DIR).toBe(explicit ? world.at(".claude") : "");
+    settings(!explicit);
+    expect(await dispatch("t")).toMatchObject({ action: "reject", message: /profile/ });
+    await expectRefused("t", /profile/);
+  });
+
+  it("keeps a legacy lock and remembers the sign-in on its next use", async () => {
+    mkdirSync(world.at(".claude"));
+    thread("t");
+    await host.bb.storage.kv.set("thread:t", {
+      subscription: "plain", client: "claude", folder: world.at(".claude"), locked: true,
+      moved: false, ignored: [], warning: [], refused: false,
+    });
+    writeSettings("[subscription plain]\nclient = claude\nprofile = ~/.claude");
+    expect((await environment("t")).CLAUDE_CONFIG_DIR).toBe(world.at(".claude"));
+    writeSettings("[subscription plain]\nclient = claude");
+    await expectRefused("t", /profile/);
+  });
+
+  it.each([true, false])("detects a profile redirected by a link (started as a link: %s)", async (linked) => {
+    thread("t");
+    writeSettings(FILE.replace("~/.claude-b", "~/linked"));
+    if (linked) symlinkSync(world.at(".claude-b"), world.at("linked"));
+    else mkdirSync(world.at("linked"));
+    await choose("second");
+    expect((await environment("t")).CLAUDE_CONFIG_DIR).toBe(world.at("linked"));
+    rmSync(world.at("linked"), { recursive: true });
+    symlinkSync(world.at(".codex-b"), world.at("linked"));
+    await expectRefused("t", /profile/);
+  });
+
+  it("clears keys when bb probes the first available subscription or finds none", async () => {
+    const blank = { ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "" };
+    expect(await environment(null)).toEqual({ ...blank, CLAUDE_CONFIG_DIR: world.at(".claude-a") });
+    expect(await environment(null, "here", "codex")).toMatchObject({ CODEX_API_KEY: "", OPENAI_API_KEY: "" });
     rmSync(world.at(".claude-a"), { recursive: true });
-    expect(await environment(null)).toEqual({ CLAUDE_CONFIG_DIR: world.at(".claude-b") });
-    expect(await environment(null, "elsewhere")).toEqual({});
+    expect(await environment(null)).toEqual({ ...blank, CLAUDE_CONFIG_DIR: world.at(".claude-b") });
+    expect(await environment(null, "elsewhere")).toEqual(blank);
     writeSettings("broken");
-    expect(await environment(null)).toEqual({});
+    expect(await environment(null)).toEqual(blank);
   });
 
   it("runs the program of the desktop app", async () => {
@@ -260,7 +301,7 @@ describe("choosing", () => {
     expect(await environment(null, "here", "codex")).toMatchObject({
       BB_CODEX_BRIDGE_APP_SERVER_COMMAND: codex, BB_CODEX_BRIDGE_APP_SERVER_ARGS: '["app-server"]',
     });
-    expect(await environment(null, "elsewhere")).toEqual({});
+    expect(await environment(null, "elsewhere")).not.toHaveProperty("BB_CLAUDE_CODE_EXECUTABLE");
   });
 
   it("leaves other providers alone", async () => {
@@ -269,8 +310,100 @@ describe("choosing", () => {
   });
 });
 
+describe("Codex sign-in", () => {
+  const providerId = "codex";
+  const target = { providerId, threadId: "t", projectId: "p" };
+  const program = () => world.at("Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex");
+  function desktop(body: string) {
+    mkdirSync(path.dirname(program()), { recursive: true });
+    writeFileSync(program(), `#!/bin/sh
+[ "$*" = "login status" ] || exit 1
+echo checked >> "$CODEX_HOME/checks"
+${body}
+`, { mode: 0o755 });
+  }
+  beforeEach(async () => {
+    thread("t", { providerId });
+    await choose("third", null, providerId);
+  });
+
+  it.each(["Logged in using an API key", "API key configured"])("refuses %s at both checks and on probes", async (status) => {
+    desktop(`echo "${status} - private details" >&2`);
+    const result = await dispatch("t");
+    expect(result).toMatchObject({ action: "reject", message: /API key/ });
+    expect(JSON.stringify(result)).not.toContain("private details");
+    for (const id of ["t", null]) {
+      expect((await environment(id, "here", providerId)).CODEX_HOME).toBe(NO_SIGN_IN);
+    }
+    const view = await rpc<State>("state", { ...target, details: true });
+    expect(view.subscriptions[0]).toMatchObject({ selectable: false, problems: [expect.stringMatching(/API key/)] });
+    expect(readFileSync(world.at(".codex-a/checks"), "utf8")).toBe("checked\n");
+  });
+
+  it("shares the desktop check for ChatGPT only within the same profile", async () => {
+    desktop('case "$CODEX_HOME" in */.codex-a) echo "Logged in using ChatGPT" >&2 ;; *) echo "API key configured" >&2 ;; esac');
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+    expect((await environment("t", "here", providerId)).CODEX_HOME).toBe(world.at(".codex-a"));
+    expect(readFileSync(world.at(".codex-a/checks"), "utf8")).toBe("checked\n");
+    writeSettings(FILE.replace("~/.codex-a", "~/.codex-b"));
+    thread("other", { providerId });
+    expect(await dispatch("other")).toMatchObject({ action: "reject", message: /API key/ });
+  });
+
+  it.each(['echo "unrecognized"', "exec /bin/sleep 8"])("warns without holding the turn for %s", async (body) => {
+    desktop(body);
+    const started = Date.now();
+    expect((await environment("t", "here", providerId)).CODEX_HOME).toBe(world.at(".codex-a"));
+    expect(Date.now() - started).toBeLessThan(2_000);
+    const view = await rpc<State>("state", { ...target, details: false });
+    expect(view).toMatchObject({ warning: [], refusal: null, loginWarning: expect.stringMatching(/could not verify/i) });
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+  });
+});
+
 describe("a live Claude session", () => {
   const live = { providerId: "claude-live" };
+
+  it("allows another choice after a failed first start only while there is no history", async () => {
+    const failed = async (id: string) => {
+      const current = thread(id, { ...live, status: "error", sourceThreadId: id === "fork" ? "t" : null });
+      await host.harness.behavior.emitThreadEvent("thread.failed", { thread: current, error: "untrusted" });
+    };
+    thread("t", live);
+    await choose("second");
+    await environment("t", "here", live.providerId);
+    await failed("t");
+    const view = () => rpc<State>("state", { threadId: "t", projectId: "p", ...live, details: false });
+    expect((await view()).locked).toBe(false);
+    await choose("first", "t", live.providerId);
+    expect((await environment("t", "here", live.providerId)).CLAUDE_CONFIG_DIR).toBe(world.at(".claude-a"));
+    ran.add("t");
+    await failed("t");
+    expect((await view()).locked).toBe(true);
+    thread("fork", { ...live, sourceThreadId: "t" });
+    await environment("fork", "here", live.providerId);
+    await failed("fork");
+    for (const id of ["t", "fork"]) {
+      await expect(choose("second", id, live.providerId)).rejects.toThrow(/already has history/);
+    }
+  });
+
+  it("checks again for a late session identity before changing the choice", async () => {
+    thread("t", live);
+    await choose("second");
+    await environment("t", "here", live.providerId);
+    const failed = thread("t", { ...live, status: "error" });
+    await host.harness.behavior.emitThreadEvent("thread.failed", { thread: failed, error: "failed" });
+    const view = await rpc<State>("state", { threadId: "t", projectId: "p", ...live, details: false });
+    expect(view.locked).toBe(false);
+    ran.add("t");
+    await expect(choose("first", "t", live.providerId)).rejects.toThrow(/already has history/);
+    await environment("t", "here", live.providerId);
+    // Missing event data on a later failure cannot undo an established lock.
+    ran.delete("t");
+    await host.harness.behavior.emitThreadEvent("thread.failed", { thread: failed, error: "failed" });
+    await expect(choose("first", "t", live.providerId)).rejects.toThrow(/already has history/);
+  });
 
   it("starts nothing until a subscription is chosen", async () => {
     thread("t", live);
@@ -422,13 +555,14 @@ describe("folder rules", () => {
     expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
   });
 
-  it("takes Send now on a held message as an answer", async () => {
+  it("allows Send now, an edit or compaction only once on a held message", async () => {
     await host.harness.behavior.setSettings({ folderLimit: "soft" });
     await dispatch("t");
     expect(await state("t")).toMatchObject({ refused: false, warning: [expect.any(String)] });
     expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
     expect((await state("t")).refusal).toBeNull();
-    expect(await dispatch("t")).toEqual({ action: "proceed" });
+    await expectRefused("t", /kept away from/);
+    expect(await dispatch("t")).toMatchObject({ action: "wait" });
   });
 });
 
@@ -582,14 +716,38 @@ describe("moving a thread that has history", () => {
   });
 
   it("stays where it was when a turn begins during the copy", async () => {
+    const extras = path.join(path.dirname(history(".claude-a")), SESSION);
+    mkdirSync(extras);
+    writeFileSync(path.join(extras, "result"), "one");
     let asked = 0;
+    let touched = false;
     host.harness.sdk.stub("threads.get", async () => {
       asked += 1;
+      if (asked === 3) touched = existsSync(path.dirname(history(".claude-b")));
       return { ...threads.get("t")!, status: asked < 3 ? "idle" : "active" } as never;
     });
     await expect(move("second")).rejects.toThrow(/Move it when it is idle/);
     expect(asked).toBe(3);
+    expect(touched).toBe(false);
+    expect(existsSync(path.dirname(history(".claude-b")))).toBe(false);
     expect(await state("t")).toMatchObject({ chosen: "first" });
+  });
+
+  it("reports the copy in the target if saving the new subscription fails", async () => {
+    vi.spyOn(host.bb.storage.kv, "set").mockRejectedValueOnce(new Error("storage failed"));
+    await expect(move("second")).rejects.toThrow(/history.*second/i);
+    expect(readFileSync(history(".claude-b"), "utf8")).toBe("one\n");
+    expect(await state("t")).toMatchObject({ chosen: "first" });
+  });
+
+  it("reports a partial move if the transcript cannot follow the tool results", async () => {
+    const extras = (profile: string) => path.join(path.dirname(history(profile)), SESSION);
+    mkdirSync(extras(".claude-a"));
+    writeFileSync(path.join(extras(".claude-a"), "result"), "one");
+    mkdirSync(history(".claude-b"), { recursive: true });
+    await expect(move("second")).rejects.toThrow(/history.*second/i);
+    expect(await state("t")).toMatchObject({ chosen: "first" });
+    expect(readFileSync(history(".claude-a"), "utf8")).toBe("one\n");
   });
 
   it("lets a cleared thread choose again, and sends nothing of what was cleared", async () => {

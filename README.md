@@ -1,8 +1,9 @@
 # Subscriptions for bb
 
 A [bb](https://github.com/get-bb/bb) plugin that runs each thread on the Claude
-Code or Codex subscription you choose. It uses the sign-ins you already have,
-never an API key.
+Code or Codex profile you choose. Use profiles signed in with a subscription.
+The plugin [checks the Codex login method](#sign-ins-and-billing) but cannot
+guarantee how either client bills a request.
 
 ## What it does
 
@@ -12,6 +13,8 @@ never an API key.
 - A thread stays on its subscription once it has run: its history is in that
   subscription's folder. A fork and a child thread take the subscription of the
   thread they come from.
+- If the first start fails before bb records a session, you can choose again.
+  A fork already has history and keeps its source's subscription.
 - A Claude thread can [move](#moving-a-thread) to another Claude subscription.
 - A thread that ran before the plugin did, or while it was off, does not start
   until you choose the subscription that holds its history.
@@ -48,7 +51,10 @@ runs there, in the same thread.
 - The original stays in the old folder. Moving back brings the newer history
   along; whatever the copy there holds beyond it is kept beside it, in a file or
   folder named `….before-move-<time>`.
-- The thread has to be idle, without background tasks.
+- The plugin prepares the copy in the source profile and checks again that the
+  thread is idle and has no background tasks before writing to the destination.
+  A failure or interruption after that check can leave a partial or complete
+  copy there. Check the subscription shown in bb before sending again.
 - After "clear context" there is nothing to move: just choose.
 - For a moved thread the plugin sets `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`.
   Without it Claude Code refuses a session that began on another account.
@@ -98,6 +104,25 @@ A live thread runs a copy of it, kept in the plugin's data folder as long as som
 old version at each update, and the background sessions of Claude Code may end when their program is deleted.
 Without the app, the program on `PATH` runs; an update that replaces that file can have the same effect. For live threads, `BB_CLAUDE_CODE_EXECUTABLE` names another one.
 
+## Sign-ins and billing
+
+The plugin clears these variables for both thread launches and probes such as
+listing models.
+
+- **Claude Code**, including live sessions, gets empty `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN`. The plugin does not
+  check how Claude Code signs in or whether the profile uses API billing.
+- **Codex** gets empty `CODEX_API_KEY` and `OPENAI_API_KEY`. The plugin runs
+  `codex login status` with the profile's `CODEX_HOME`, using the ChatGPT app's
+  program when available and otherwise the one on `PATH`. It never reads the
+  sign-in file. A reported API key blocks the profile. A ChatGPT login passes.
+  An unknown answer, failure or one-second timeout allows the turn with a
+  warning in bb. Results are shared for ten seconds, so a change of login may
+  take that long to register.
+
+These checks do not verify a paid plan, who owns the account, or other ways
+the client can get credentials from its settings.
+
 ## Subscriptions file
 
 The plugin reads `~/.config/mothership/subscriptions.ini` and never writes it. The
@@ -118,7 +143,16 @@ client = codex
 profile = ~/.codex-two
 ```
 
-Without `profile` the client's default folder is used. Quotas come from
+Without `profile` the client's default folder is used. A thread keeps both the
+profile value and the folder it points to. Setting `profile = ~/.claude` and
+leaving it out can select different sign-ins. Older records kept only the
+folder, so the first successful check pins the current sign-in.
+
+The plugin checks the names of `[rule NAME]`, `[worker NAME]`,
+`[worker-defaults]` and `[worker-skills]` but ignores their contents.
+Missing worker bundles do not stop bb.
+
+Quotas come from
 `mothership agent limits`. The last answer counts
 until its reset. When there is none (the command is missing, fails, or takes more
 than eight seconds the first time), the quota is unknown and does not hold a
@@ -156,9 +190,9 @@ npx bb plugin install .
   either, unless you set the variable there.
 - If another plugin sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, bb keeps the value
   of the plugin it loaded first.
-- "Send now" on a held message counts as "Continue anyway". So does an edit, a
-  compaction or a cleared goal while a message is held: bb does not tell the
-  plugin which of them it was.
+- bb cannot distinguish "Send now" on a held message from an edit, a compaction
+  or a cleared goal. Any of them can pass the warning once. Only "Continue
+  anyway" in the plugin remembers the answer for the rest of the thread.
 - An edit or a compaction waits at most 1.5 seconds for the quota. Right after bb
   starts it can go through before a low quota is known.
 
