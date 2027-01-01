@@ -61,8 +61,10 @@ async function obey($: any, order: any) {
     waiting++;
     try {
       // `wait: false` lets the message into the running turn, after the command under way.
-      await $.prompt.submit({ text: order.text, asUser: true, wait: order.wait });
-      await tell($, { kind: "taken", id: order.id });
+      const answer = await $.prompt.submit({ text: order.text, asUser: true, wait: order.wait });
+      await tell($, answer.drop === undefined ? { kind: "taken", id: order.id } : { kind: "refused", why: answer.drop });
+    } catch (error) {
+      await tell($, { kind: "refused", why: String(error) });
     } finally {
       waiting--;
     }

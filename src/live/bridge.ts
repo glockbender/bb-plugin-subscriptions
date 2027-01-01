@@ -155,6 +155,11 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       case "taken":
         thread.sent--;
         return emit(threadId, { kind: "input.accepted", clientRequestId: message.id as never });
+      case "refused":
+        thread.sent--;
+        // Into a running turn it did not enter, and that turn goes on.
+        if (thread.working) return emit(threadId, { kind: "provider.warning", summary: "The message was not sent", details: message.why });
+        return endTurn(threadId, thread, "failed", `The message was not sent: ${message.why}`);
       case "turn":
         thread.fail?.();
         thread.working = true;
@@ -279,7 +284,6 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     threads.set(threadId, thread);
     const providerThreadId = (thread.providerThreadId = thread.session.id);
     notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, { threadId, providerThreadId });
-    if (thread.session.working) hear(threadId, thread, { kind: "turn" });
     return { providerThreadId };
   }
 
@@ -323,8 +327,17 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     });
   }
 
-  const placeOf = ({ cwd, options }: { cwd: string; options: { model?: string; reasoningLevel?: string; instructions?: string; permissionMode: string; envVars?: Record<string, string> } }): SessionPlace =>
-    ({ dataDir, cwd, full: options.permissionMode === "full", model: options.model, effort: options.reasoningLevel, instructions: options.instructions, envVars: options.envVars });
+  type Options = ReturnType<typeof threadStartParamsSchema.parse>["options"];
+  function placeOf({ cwd, options, disallowedTools }: { cwd: string; options: Options; disallowedTools?: string[] }): SessionPlace {
+    // Without the variable Claude Code would take whatever sign-in the machine has. Empty is the default folder.
+    if (options.envVars?.[PROFILE] === undefined) {
+      throw new BridgeError(BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "No subscription was given for this thread, so it was not started.");
+    }
+    return {
+      dataDir, cwd, full: options.permissionMode === "full", model: options.model, effort: options.reasoningLevel,
+      instructions: options.instructions, forbidden: disallowedTools, envVars: options.envVars,
+    };
+  }
 
   const methods: Record<string, (params: unknown) => unknown> = {
     [BRIDGE_REQUEST_METHODS.initialize]: (raw) => {
@@ -374,11 +387,15 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       }
       return {};
     },
-    [BRIDGE_REQUEST_METHODS.threadBackgroundTaskStop]: (raw) => {
+    [BRIDGE_REQUEST_METHODS.threadBackgroundTaskStop]: async (raw) => {
       const { threadId, familyId } = threadBackgroundTaskStopParamsSchema.parse(raw);
       const { session, helpers } = threadOf(threadId);
       const about = helpers.get(familyId);
-      if (about !== undefined) session.tell({ kind: "stopHelper", id: familyId, about });
+      if (about === undefined) return {};
+      session.tell({ kind: "stopHelper", id: familyId, about });
+      for (const end = Date.now() + STOP_MS; helpers.has(familyId); await new Promise((resolve) => setTimeout(resolve, 20))) {
+        if (Date.now() > end) throw new BridgeError(BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT, "The helper did not stop");
+      }
       return {};
     },
   };

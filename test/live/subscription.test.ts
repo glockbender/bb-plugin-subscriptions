@@ -18,6 +18,13 @@ describe("the subscription", () => {
     expect(existsSync(world.at("config/projects"))).toBe(true);
   });
 
+  it("has to be named, or the thread does not start", async () => {
+    world = await liveWorld(() => ({ text: ["Hello"] }));
+    await expect(world.start("one", { envVars: undefined })).rejects.toThrow("No subscription");
+    await expect(world.start("one", { envVars: { PATH: "/usr/bin" } })).rejects.toThrow("No subscription");
+    expect(world.api.requests).toEqual([]);
+  });
+
   it("is never changed under a thread", async () => {
     world = await liveWorld(() => ({ text: ["Hello"] }));
     await expect(world.say(await world.start(), "hello", refused)).rejects.toThrow("another subscription");
@@ -36,6 +43,23 @@ it("the model, the effort and bb's instructions reach Claude, also when they cha
   const seen = world.api.requests.map(({ body }) => [body.model, (body as { output_config?: { effort?: string } }).output_config?.effort]);
   expect(seen).toEqual([["claude-sonnet-5-6", "low"], ["claude-opus-5-6", "high"]]);
   expect(JSON.stringify(world.api.requests[1]!.body.system)).toContain("BB SAYS HELLO");
+});
+
+it("a tool that bb forbids is not there, also after bb was closed", async () => {
+  world = await liveWorld(() => ({ text: ["Hello"] }));
+  const thread = await world.start("one", { disallowedTools: ["Write", "WebFetch"] });
+  await world.say(thread, "hello");
+  await world.boundary();
+  world.restart();
+  await world.resume(thread);
+  await world.say(thread, "hello again");
+  await world.boundary();
+  expect(world.api.requests).toHaveLength(2);
+  for (const { body } of world.api.requests) {
+    const tools = body.tools!.map(({ name }) => name);
+    expect(tools).toContain("Bash");
+    expect(tools).not.toContain("Write");
+  }
 });
 
 it("what the requests cost is shown", async () => {

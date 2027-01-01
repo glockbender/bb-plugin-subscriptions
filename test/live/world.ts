@@ -1,5 +1,5 @@
-import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { threadDeltaNotificationParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";
@@ -36,7 +36,10 @@ export function door() {
 export async function liveWorld(answer: (request: ApiRequest) => Reply, { trusted = true, env = {} as Record<string, string> } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "bb-live-")));
   const at = (name: string) => path.join(root, name);
-  for (const name of ["config", "work", "data"]) mkdirSync(at(name));
+  for (const name of ["config", "work", "data", "bin"]) mkdirSync(at(name));
+  // A link that a test can take away, so that a dying bridge cannot stop its sessions.
+  const link = () => symlinkSync(execFileSync("/usr/bin/which", ["claude"], { encoding: "utf8" }).trim(), at("bin/claude"));
+  link();
   writeFileSync(
     at("config/.claude.json"),
     JSON.stringify({
@@ -47,6 +50,7 @@ export async function liveWorld(answer: (request: ApiRequest) => Reply, { truste
   );
   const api = await fakeAnthropic(answer);
   const envVars: Record<string, string> = {
+    PATH: `${at("bin")}:/usr/bin:/bin`,
     CLAUDE_CONFIG_DIR: at("config"),
     ANTHROPIC_BASE_URL: api.url,
     ANTHROPIC_AUTH_TOKEN: "fake",
@@ -79,7 +83,8 @@ export async function liveWorld(answer: (request: ApiRequest) => Reply, { truste
     if (reply.error) throw new Error(reply.error.message);
     return reply.result;
   };
-  const session = (threadId: string, more: object = {}) => ({ threadId, cwd: at("work"), options: options(more), instructionMode: "append" });
+  const session = (threadId: string, { disallowedTools, ...more }: { disallowedTools?: string[]; [option: string]: unknown } = {}) =>
+    ({ threadId, cwd: at("work"), options: options(more), disallowedTools, instructionMode: "append" });
   const world = {
     root, api, at, request, send, sendLine, options,
     get messages() { return messages; },
@@ -91,9 +96,9 @@ export async function liveWorld(answer: (request: ApiRequest) => Reply, { truste
       world.deltas(threadId).filter((d) => d.kind === "item.textDelta" && d.channel === "agentMessage").map((d) => d.text),
     boundary: (count = 1, threadId = "one") =>
       until(`the end of turn ${count}`, () => world.deltas(threadId).filter((d) => d.kind === "turn.boundary")[count - 1]),
-    start: async (threadId = "one", more: object = {}) =>
+    start: async (threadId = "one", more: Record<string, unknown> = {}) =>
       (await request("thread/start", session(threadId, more))).providerThreadId as string,
-    resume: async (providerThreadId: string, threadId = "one", more: object = {}) =>
+    resume: async (providerThreadId: string, threadId = "one", more: Record<string, unknown> = {}) =>
       (await request("thread/resume", { ...session(threadId, more), providerThreadId })).providerThreadId as string,
     say: (providerThreadId: string, text: string, { threadId = "one", ...more }: { threadId?: string; [key: string]: unknown } = {}) =>
       request("turn/start", {
@@ -112,6 +117,13 @@ export async function liveWorld(answer: (request: ApiRequest) => Reply, { truste
     prompt: (count = 1) => until(`permission prompt ${count}`, () => messages.filter((m) => m.method === "interaction/request")[count - 1]),
     /** bb quits and starts again: a new bridge over the same files. */
     restart: () => { bridge.close(); messages = []; taken = 0; bridge = start(); },
+    /** bb is killed: nobody stops the session. */
+    crash: () => {
+      rmSync(at("bin/claude"));
+      world.restart();
+      link();
+      for (const id of readdirSync(at("data/threads"))) rmSync(at(`data/threads/${id}/left`), { force: true });
+    },
     claude: (...args: string[]) =>
       new Promise<string>((resolve) =>
         execFile("claude", args, { env: { ...process.env, ...envVars }, cwd: at("work"), timeout: 20_000 }, (_e, out, err) => resolve(out + err))),
