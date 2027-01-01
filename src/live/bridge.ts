@@ -146,6 +146,7 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     if (!thread.working && thread.starting === undefined) return;
     const confirmed = thread.working;
     thread.starting = undefined;
+    thread.damaged = false;
     clearTimeout(thread.timer);
     thread.timer = undefined;
     thread.failure = undefined;
