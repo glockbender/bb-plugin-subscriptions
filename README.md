@@ -74,8 +74,8 @@ Code plugin inside it ([claude-plugin](claude-plugin)).
   it edits files and runs some harmless commands without asking. With full access Claude Code runs
   in its `bypassPermissions` mode, which you have to have accepted once in Claude
   Code. Deny rules hold in every mode.
-  After a no, bb shows a note in place of a part of the answer that repeats the call: Claude Code
-  does not let a plugin pass it on.
+  After a no, bb can show a note in place of a part of the answer that repeats the call: Claude Code
+  does not always let a plugin pass it on.
 - When bb quits, the session is stopped. The next message continues it with the same
   history. After a crash of bb the session works on unseen until you open the thread; then
   it is stopped with its commands and helpers, and the thread goes on from its history.
