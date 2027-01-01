@@ -7,9 +7,9 @@ import type { State } from "../src/contract";
 const STATE: State = {
   fatal: null, chosen: "first", locked: false, movable: false, warning: [], refused: false, refusal: null,
   subscriptions: [
-    { name: "first", purpose: "trial", left: 40, resetsAt: null, problems: [], selectable: true },
-    { name: "second", purpose: "", left: null, resetsAt: null, problems: ["kept away"], selectable: false },
-    { name: "third", purpose: "", left: 9, resetsAt: null, problems: [], selectable: true },
+    { name: "first", purpose: "trial", left: 40, resetsAt: null, problems: [], folderRules: true, selectable: true },
+    { name: "second", purpose: "", left: null, resetsAt: null, problems: ["kept away"], folderRules: true, selectable: false },
+    { name: "third", purpose: "", left: 9, resetsAt: null, problems: [], folderRules: true, selectable: true },
   ],
 };
 
@@ -65,6 +65,22 @@ it("moves a thread only after a second, explicit yes", async () => {
   expect(calls).toEqual([]);
   fireEvent.click(slot.getByText("Move the thread"));
   await waitFor(() => expect(calls).toEqual([["move", { threadId: "t", name: "third" }]]));
+});
+
+it("says before a move which rule it breaks, or that there is none to break", async () => {
+  const [first, second, third] = STATE.subscriptions;
+  const { slot } = await render("actions", {
+    ...STATE, locked: true, movable: true,
+    subscriptions: [first!, { ...second!, selectable: true }, { ...third!, folderRules: false }],
+  });
+  fireEvent.click(await slot.findByText(/first · 40%/));
+  fireEvent.click((await slot.findByText("second")).closest("button")!);
+  await slot.findByText("Move this thread to second?");
+  await slot.findByText("kept away");
+  expect(slot.queryByText(/no folder rules/)).toBeNull();
+  fireEvent.click(slot.getByText("Back"));
+  fireEvent.click((await slot.findByText("third")).closest("button")!);
+  await slot.findByText(/no folder rules for third/);
 });
 
 it("opens the warning by itself and sends the answer", async () => {

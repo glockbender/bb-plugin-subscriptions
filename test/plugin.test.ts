@@ -46,6 +46,7 @@ let quota: Record<string, Quota | null>;
 let place: string;
 let threads: Map<string, ReturnType<typeof makeThreadResponse>>;
 let ran: Set<string>;
+let cleared: Set<string>;
 let tasks: unknown[];
 
 const SESSION = "6ab549f3-9396-463b-903a-dc01c77cba5b";
@@ -56,6 +57,7 @@ beforeEach(() => {
   place = world.at("code/own");
   threads = new Map();
   ran = new Set();
+  cleared = new Set();
   tasks = [];
   writeSettings(FILE);
   host = createFakePluginHost({
@@ -65,10 +67,22 @@ beforeEach(() => {
       threads: {
         get: async ({ threadId }: { threadId: string }) => threads.get(threadId)! as never,
         events: {
-          list: async ({ threadId }: { threadId: string }) =>
-            (ran.has(threadId)
-              ? [{ type: "thread/identity", data: { providerThreadId: SESSION } }]
-              : []) as never,
+          list: async ({ threadId, types, order }: {
+            threadId: string; types?: readonly string[]; order?: string;
+          }) => {
+            const identity = (seq: number, providerThreadId: string) =>
+              ({ seq, type: "thread/identity", data: { providerThreadId } });
+            const all = [
+              ...(ran.has(threadId) ? [identity(1, "older"), identity(5, SESSION)] : []),
+              ...(cleared.has(threadId)
+                ? [{
+                    seq: 7, type: "system/operation",
+                    data: { operation: "context_clear", status: "completed" },
+                  }]
+                : []),
+            ].filter(({ type }) => types?.includes(type));
+            return (order === "desc" ? all.reverse() : all) as never;
+          },
         },
         experimental_backgroundTasks: { list: async () => ({ backgroundTasks: tasks }) as never },
       },
@@ -454,11 +468,14 @@ describe("what cannot be trusted stops the thread, also with soft limits", () =>
 describe("moving a thread that has history", () => {
   const history = (profile: string) => world.at(`${profile}/projects/-code-own/${SESSION}.jsonl`);
   const move = (name: string, threadId = "t") => rpc("move", { threadId, name });
+  const finish = (id: string) =>
+    host.harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(id)! } as never);
 
   beforeEach(async () => {
     thread("t", { status: "idle" });
     await choose("first");
     await environment("t");
+    await finish("t");
     ran.add("t");
     mkdirSync(path.dirname(history(".claude-a")), { recursive: true });
     writeFileSync(history(".claude-a"), "one\n");
@@ -466,6 +483,7 @@ describe("moving a thread that has history", () => {
 
   it("continues from a copy, and lets Claude Code open it, for the thread and its forks", async () => {
     expect(await environment("t")).not.toHaveProperty("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG");
+    await finish("t");
     expect(await state("t")).toMatchObject({ chosen: "first", movable: true });
     await move("second");
     expect(readFileSync(history(".claude-b"), "utf8")).toBe("one\n");
@@ -504,14 +522,56 @@ describe("moving a thread that has history", () => {
     expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
   });
 
+  it("waits for a turn that was admitted but that bb does not show as active yet", async () => {
+    await environment("t");
+    await expect(move("second")).rejects.toThrow(/Move it when it is idle/);
+    await finish("t");
+    await move("second");
+  });
+
+  it("stays where it was when a turn begins during the copy", async () => {
+    let asked = 0;
+    host.harness.sdk.stub("threads.get", async () => {
+      asked += 1;
+      return { ...threads.get("t")!, status: asked < 3 ? "idle" : "active" } as never;
+    });
+    await expect(move("second")).rejects.toThrow(/Move it when it is idle/);
+    expect(asked).toBe(3);
+    expect(await state("t")).toMatchObject({ chosen: "first" });
+  });
+
+  it("lets a cleared thread choose again, and sends nothing of what was cleared", async () => {
+    await move("second");
+    cleared.add("t");
+    expect(await state("t")).toMatchObject({ chosen: "second", locked: false, movable: false });
+    expect(await environment("t")).not.toHaveProperty("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG");
+    await finish("t");
+    rmSync(history(".claude-a"));
+    await expect(move("first")).rejects.toThrow(/Just choose/);
+    await choose("first", "t");
+    expect(existsSync(history(".claude-a"))).toBe(false);
+    expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
+  });
+
   it("holds to the hard limits of the new subscription", async () => {
     thread("b", { status: "idle" });
     await choose("second", "b");
     place = world.at("work/app");
     await environment("b");
+    await finish("b");
     ran.add("b");
     await expect(move("first", "b")).rejects.toThrow(/kept away from/);
     expect(await state("b")).toMatchObject({ chosen: "second" });
+  });
+
+  it("applies rules written to the file later, to the next move and to a moved thread", async () => {
+    await move("second");
+    writeSettings(FILE.replace("profile = ~/.claude-b", "profile = ~/.claude-b\ndeny = ~/code"));
+    expect(await dispatch("t")).toMatchObject({ action: "reject", message: /kept away from/ });
+    await expectRefused("t", /kept away from/);
+    await move("first");
+    await expect(move("second")).rejects.toThrow(/kept away from/);
+    expect(await environment("t")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-a") });
   });
 
   it("refuses a thread without history, the same subscription, and Codex", async () => {

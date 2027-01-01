@@ -101,12 +101,22 @@ function SubscriptionDialog({
             <DialogDescription>
               The whole conversation, with everything the agent read, goes to the account of{" "}
               {moveTo} and falls under its terms. A copy stays with {state?.chosen}.
+              {warning.length > 0 && !state?.refused && " The waiting message goes there too."}
             </DialogDescription>
           </DialogHeader>
           <p className="text-sm text-muted-foreground">
             The first message there reads the whole history again. Quota of {moveTo}:{" "}
             {quotaText(goal?.left ?? null, goal?.resetsAt ?? null)}.
           </p>
+          {goal?.problems.map((problem) => (
+            <p key={problem} className="text-sm text-destructive">{problem}</p>
+          ))}
+          {goal?.folderRules === false && (
+            <p className="text-sm text-destructive">
+              The settings file has no folder rules for {moveTo}, so nothing checks whether this
+              conversation may go there.
+            </p>
+          )}
           {error !== null && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
             <Button

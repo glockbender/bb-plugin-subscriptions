@@ -36,14 +36,20 @@ runs there, in the same thread.
 - The whole conversation goes to another account and falls under its terms. So
   the plugin never moves a thread by itself, however low the quota is.
 - The folder rules and the quota of the new subscription apply as for a new thread.
+  The file is read again for each move and each message, so a new rule counts at
+  once, for threads moved earlier too. When the new subscription has no folder
+  rules, the dialog says so.
+- The rules judge the folders the thread works in, not what the agent read
+  elsewhere or what you pasted.
 - The first message after a move reads the whole history again, mostly outside
   the prompt cache, and that counts against the new quota.
 - Hidden reasoning of earlier turns does not carry over; messages and tool
   results do.
 - The original stays in the old folder. Moving back brings the newer history
-  along; a copy there that holds anything more is kept as
-  `<session>.jsonl.before-move-<time>`.
+  along; whatever the copy there holds beyond it is kept beside it, in a file or
+  folder named `….before-move-<time>`.
 - The thread has to be idle, without background tasks.
+- After "clear context" there is nothing to move: just choose.
 - For a moved thread the plugin sets `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`.
   Without it Claude Code refuses a session that began on another account.
 

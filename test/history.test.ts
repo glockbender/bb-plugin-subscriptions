@@ -49,6 +49,20 @@ it("replaces an earlier copy that this one continues, and keeps one that says mo
   expect(read(`b/projects/-x/${kept[0]}`)).toContain("only here");
 });
 
+it("keeps subagent files and tool results that say more than the copy", async () => {
+  write(`a/projects/-x/${ID}/subagents/agent-1.jsonl`, "sub\n");
+  await copy();
+  write(`a/projects/-x/${ID}/subagents/agent-1.jsonl`, "sub\nmore\n");
+  await copy();
+  expect(readdirSync(at("b/projects/-x")).sort()).toEqual([ID, `${ID}.jsonl`]);
+  write(`b/projects/-x/${ID}/tool-results/only-here.txt`, "result");
+  await copy();
+  const kept = readdirSync(at("b/projects/-x")).filter((name) => name.includes(".before-move-"));
+  expect(kept).toHaveLength(1);
+  expect(read(`b/projects/-x/${kept[0]}/tool-results/only-here.txt`)).toBe("result");
+  expect(readdirSync(at(`b/projects/-x/${ID}`))).toEqual(["subagents"]);
+});
+
 it("leaves a history that both profiles share alone", async () => {
   symlinkSync(at("a/projects"), at("b/projects"));
   await copy();

@@ -64,6 +64,9 @@ type ThreadFacts = {
 };
 type Folders = { path: string | null; additionalPaths: { path: string }[] };
 
+/** An edit prepares its turn this long at most; normally the end of the turn comes first. */
+const STARTING_MILLISECONDS = 60_000;
+
 export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencies): void {
   const kv = bb.storage.kv;
   const quotas = cachedQuota(readQuota, (message) => bb.log.warn(message));
@@ -164,15 +167,35 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     refused: false,
   });
 
-  async function hasRun(threadId: string): Promise<boolean> {
-    if (threadId === "") return false;
-    const events = await bb.sdk.threads.events.list({
-      threadId,
-      types: ["thread/identity"],
-      limit: 1,
-    });
-    return events.length > 0;
+  /**
+   * bb asks for the environment before it shows the thread as active, and for an
+   * edit some time before. Until then only the plugin knows that a turn begins.
+   */
+  const admitted = new Map<string, number>();
+  const isStarting = (threadId: string) =>
+    Date.now() - (admitted.get(threadId) ?? -Infinity) < STARTING_MILLISECONDS;
+
+  /** The Claude or Codex session bb would continue; after "clear context" it begins a new one. */
+  async function sessionOf(threadId: string): Promise<{ id: string | null; cleared: boolean }> {
+    if (threadId === "") return { id: null, cleared: false };
+    const latest = { threadId, order: "desc" } as const;
+    const [[identity], operations] = await Promise.all([
+      bb.sdk.threads.events.list({ ...latest, types: ["thread/identity"], limit: 1 }),
+      bb.sdk.threads.events.list({ ...latest, types: ["system/operation"], limit: 100 }),
+    ]);
+    const clear = operations.find(
+      (event) =>
+        event.type === "system/operation" &&
+        event.data.operation === "context_clear" &&
+        event.data.status === "completed",
+    );
+    const cleared = clear !== undefined && clear.seq > (identity?.seq ?? 0);
+    return {
+      id: identity?.type === "thread/identity" && !cleared ? identity.data.providerThreadId : null,
+      cleared,
+    };
   }
+  const hasRun = async (threadId: string) => (await sessionOf(threadId)).id !== null;
 
   /** The thread's own record, or the one it would get now; null when somebody has to choose. */
   async function recordFor(
@@ -181,7 +204,10 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     all: Subscription[],
   ): Promise<ThreadRecord | null> {
     const own = await kv.get<ThreadRecord>(threadKey(thread.id));
-    if (own !== undefined && own !== null && own.client === client) return own;
+    if (own !== undefined && own !== null && own.client === client) {
+      const isFree = own.locked && !isStarting(thread.id) && (await sessionOf(thread.id)).cleared;
+      return isFree ? { ...own, locked: false, moved: false } : own;
+    }
     // A fork continues the history of its source, which lies in that folder.
     if (thread.sourceThreadId !== null) {
       const source = await kv.get<ThreadRecord>(threadKey(thread.sourceThreadId));
@@ -384,9 +410,9 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
       record!,
       await issuesOf(subscription, places, ENVIRONMENT_QUOTA_WAIT_MILLISECONDS),
     );
-    const unseen = await change(thread.id, async (current) => {
+    const { unseen, moved } = await change(thread.id, async (current) => {
       // The turn was already refused for time; it must leave no trace of having run.
-      if (expired()) return { next: null, result: [] };
+      if (expired()) return { next: null, result: { unseen: [], moved: false } };
       const now = stillFor(record!, current);
       // A turn that comes this far with a warning on screen was sent with "Send now".
       const seen = now.refused ? [] : now.warning.map(({ kind }) => kind);
@@ -394,16 +420,20 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         ({ kind }) => !seen.includes(kind) && !now.ignored.includes(kind),
       );
       if (unseen.length > 0) {
-        return { next: { ...now, warning: open, refused: true }, result: unseen };
+        return { next: { ...now, warning: open, refused: true }, result: { unseen, moved: false } };
       }
       const ignored = [...new Set([...now.ignored, ...open.map(({ kind }) => kind)])];
-      return { next: { ...now, locked: true, ignored, warning: [] }, result: [] };
+      // A session that begins after "clear context" belongs to this account.
+      const moved = now.moved === true && !(await sessionOf(thread.id)).cleared;
+      admitted.set(thread.id, Date.now());
+      return {
+        next: { ...now, locked: true, moved, ignored, warning: [] },
+        result: { unseen: [], moved },
+      };
     });
     if (unseen.length > 0) throw new Refusal(`${unseen.map(({ text }) => text).join("; ")}.`);
-    const admitted = { subscription, moved: record!.moved === true };
-    if (expired()) return admitted;
-    await setRefusal(thread.id, null);
-    return admitted;
+    if (!expired()) await setRefusal(thread.id, null);
+    return { subscription, moved };
   }
 
   async function admitInTime(client: Client, ctx: { threadId: string; hostId: string }) {
@@ -499,7 +529,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
 
   async function requireIdle(threadId: string): Promise<void> {
     const { status } = await bb.sdk.threads.get({ threadId });
-    if (status !== "idle" && status !== "error") {
+    if (isStarting(threadId) || (status !== "idle" && status !== "error")) {
       throw new Refusal("The thread is working. Move it when it is idle.");
     }
     // They write to the history when they end.
@@ -537,16 +567,10 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     // Hard limits stop the move here. A soft one asks at the next message, as always.
     await unanswered(threadId, next, await issuesOf(target, places, DETAILS_WAIT_MILLISECONDS));
 
-    const [identity] = await bb.sdk.threads.events.list({
-      threadId,
-      types: ["thread/identity"],
-      order: "desc",
-      limit: 1,
-    });
-    if (identity?.type !== "thread/identity") {
+    const { id: session } = await sessionOf(threadId);
+    if (session === null) {
       throw new Refusal("This thread has no history of its own yet. Send a message first.");
     }
-    const session = identity.data.providerThreadId;
     // Inside the thread's turn: the second check of a new message waits for it, and
     // then sees another subscription and refuses.
     await change(threadId, async (current) => {
@@ -559,8 +583,13 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
       await requireIdle(threadId);
       return { next, result: null };
     });
-    await setRefusal(threadId, null);
-    bb.experimental_hooks.recheck("message.dispatch");
+    try {
+      await setRefusal(threadId, null);
+      await bb.experimental_hooks.recheck("message.dispatch");
+    } catch (error) {
+      // The thread has moved; saying otherwise would be wrong.
+      describe(error);
+    }
   }
 
   bb.rpc.register(rpcContract, {
@@ -593,6 +622,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
             left: quota?.left ?? null,
             resetsAt: quota?.resetsAt ?? null,
             problems: issues.map(({ text }) => text),
+            folderRules: hasFolderRules(subscription),
             selectable: !issues.some(({ kind }) => hard[kind]),
           };
         }),
@@ -658,6 +688,10 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
       return { ok: true as const };
     },
   });
+
+  for (const event of ["thread.idle", "thread.failed"] as const) {
+    bb.events.on(event, ({ thread }) => void admitted.delete(thread.id));
+  }
 
   bb.events.on("thread.deleted", async ({ thread }) => {
     // The record stays: a fork that has not run yet still needs it.

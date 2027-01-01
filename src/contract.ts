@@ -15,6 +15,8 @@ export const subscriptionViewSchema = z.object({
   resetsAt: z.string().nullable(),
   /** Why the folder rules or the quota speak against it here. */
   problems: z.array(z.string()),
+      /** The settings file limits where it may work. */
+      folderRules: z.boolean(),
   /** False when a hard limit refuses it. */
   selectable: z.boolean(),
 });

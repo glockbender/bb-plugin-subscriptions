@@ -40,6 +40,17 @@ async function continues(longer: string, shorter: string): Promise<boolean> {
   }
 }
 
+/** Whether a folder holds a file, or the end of one, that the other folder does not. */
+async function holdsMore(folder: string, other: string): Promise<boolean> {
+  for (const entry of await readdir(folder, { withFileTypes: true, recursive: true })) {
+    if (entry.isDirectory()) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    const same = path.join(other, path.relative(folder, file));
+    if (!(await isFile(same)) || !(await continues(same, file))) return true;
+  }
+  return false;
+}
+
 /**
  * Copies a session, with its subagents and stored tool results, from one profile
  * folder to another. The original stays where it is.
@@ -56,21 +67,34 @@ export async function copyHistory(from: string, to: string, id: string): Promise
 
   const target = path.join(folder, `${id}.jsonl`);
   const temporary = `${target}.${randomUUID()}.moving`;
+  const extras = path.join(path.dirname(source), id);
+  const extrasTarget = path.join(folder, id);
+  const extrasTemporary = `${extrasTarget}.${randomUUID()}.moving`;
+  const kept = `before-move-${Date.now()}`;
   const before = await stat(source);
   try {
     await copyFile(source, temporary, constants.COPYFILE_EXCL);
+    const hasExtras = await isFolder(extras);
+    if (hasExtras) await cp(extras, extrasTemporary, { recursive: true });
     const after = await stat(source);
     if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
       throw new HistoryError("The thread is still writing its history. Try again when it is idle.");
     }
-    const extras = path.join(path.dirname(source), id);
-    if (await isFolder(extras)) await cp(extras, path.join(folder, id), { recursive: true });
+    if (hasExtras) {
+      if (await isFolder(extrasTarget)) {
+        if (await holdsMore(extrasTarget, extrasTemporary)) {
+          await rename(extrasTarget, `${extrasTarget}.${kept}`);
+        } else await rm(extrasTarget, { recursive: true });
+      }
+      await rename(extrasTemporary, extrasTarget);
+    }
     // An earlier move left a copy here. Normally it is the beginning of this one.
     if ((await isFile(target)) && !(await continues(temporary, target))) {
-      await rename(target, `${target}.before-move-${Date.now()}`);
+      await rename(target, `${target}.${kept}`);
     }
     await rename(temporary, target);
   } finally {
     await rm(temporary, { force: true });
+    await rm(extrasTemporary, { recursive: true, force: true });
   }
 }
