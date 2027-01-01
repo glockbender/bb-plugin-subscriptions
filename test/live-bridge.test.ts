@@ -12,7 +12,8 @@ async function start(asks: Record<string, Ask> = {}, working = true) {
   const bridge = createLiveBridge({ dataDir: ".", write: line => messages.push(JSON.parse(line)) });
   const send = (message: object) => bridge.handleLine(JSON.stringify({ jsonrpc: "2.0", ...message }));
   const answer = vi.fn();
-  const tell = vi.fn();
+  let orders = 0;
+  const tell = vi.fn(() => ++orders);
   vi.mocked(openSession).mockResolvedValueOnce({
     id: "session", version: checked.claudeCode[0]!, tell, asked: file => asks[file]!, answer,
     stop: vi.fn(), leave: vi.fn(),
@@ -226,4 +227,37 @@ it("denies outstanding requests on release and ignores a late approval", async (
   send({ id: prompts()[0].id, result: { decision: "allow_once" } });
   await new Promise(resolve => setImmediate(resolve));
   expect(answer.mock.calls).toEqual([["first", expect.objectContaining({ behavior: "deny" })]]);
+});
+
+it("asks about the input a hook of the person put in place of the original", async () => {
+  const { hear, prompts } = await start({ first: { tool_name: "Bash", tool_input: { command: "echo changed" }, tool_use_id: "a" } });
+  hear({ kind: "tool", tool: "Bash", id: "a" });
+  hear({ kind: "tool", tool: "Bash", id: "a", input: { command: "echo original" } });
+  hear({ kind: "ask", file: "first" });
+  await vi.waitFor(() => expect(prompts()).toHaveLength(1));
+  expect(prompts()[0].params.payload.subject).toMatchObject({ itemId: "a", command: "echo changed" });
+});
+
+it("closes a turn whose opening line was damaged", async () => {
+  const { hear, deltas } = await start({}, false);
+  hear({ kind: "damaged" });
+  hear({ kind: "end", reason: "answer" });
+  expect(deltas("turn.open")).toHaveLength(1);
+  expect(deltas("turn.boundary")).toMatchObject([{ status: "completed" }]);
+});
+
+it.each([
+  { kind: "uncertain", line: 1 },
+  { kind: "refused", line: 1, why: "no" },
+] as const)("keeps a newer message pending when an earlier one is $kind", async event => {
+  const { hear, send, options, deltas } = await start();
+  hear({ kind: "end", reason: "answer" });
+  send({ id: 3, method: "turn/start", params: {
+    threadId: "one", providerThreadId: "session", input: [{ type: "text", text: "next", mentions: [] }],
+    clientRequestId: "creq_zzzzzzzzzc", options,
+  } });
+  await new Promise(resolve => setImmediate(resolve));
+  hear(event);
+  expect(deltas("turn.boundary")).toMatchObject([{ status: "completed" }]);
+  expect(deltas("provider.warning")).toHaveLength(1);
 });
