@@ -18,7 +18,7 @@ export type SessionMessage =
   | { kind: "tool"; id: string; tool: string; input?: Record<string, unknown> }
   | { kind: "toolEnd"; id: string; failed: boolean; text: string }
   | { kind: "ask"; file: string }
-  | { kind: "end"; reason: "answer" | "aborted" | "refusal" | "error" };
+  | { kind: "end"; reason: "answer" | "aborted" | "refusal" | "error"; text?: string };
 
 /** A permission prompt of Claude Code, as its PermissionRequest hook receives it. */
 export type Ask = { tool_name: string; tool_input: Record<string, unknown> };
@@ -37,12 +37,18 @@ export type LiveSession = {
   working: boolean;
   tell(order: SessionOrder): void;
   asked(file: string): Ask;
-  answer(file: string, decision: { behavior: "allow" } | { behavior: "deny"; message: string }): void;
+  answer(file: string, decision: { behavior: "allow"; updatedInput?: object } | { behavior: "deny"; message: string }): void;
   /** Ends the process; the conversation stays and can be continued. */
   stop(): Promise<void>;
   /** The same for a bridge that is about to exit and cannot wait. */
   leave(): void;
 };
+
+/** What a Claude session sets for the programs it starts. Passed on, it would make this session look like a part of that one. */
+const INHERITED = [
+  "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_SSE_PORT", "CLAUDE_PID",
+];
 
 const START_MS = 20_000;
 const POLL_MS = 30;
@@ -94,7 +100,8 @@ export async function openSession(
   events: { onMessage(message: SessionMessage): void; onExit(): void },
 ): Promise<LiveSession> {
   const plugin = installPlugin(place.dataDir);
-  const env = cliEnv(place.envVars);
+  const env = { ...cliEnv(place.envVars) };
+  for (const name of INHERITED) delete env[name];
   const threads = path.join(place.dataDir, "threads");
   mkdirSync(threads, { recursive: true, mode: 0o700 });
   const at = (id: string, name: string) => path.join(threads, id, name);
@@ -117,6 +124,10 @@ export async function openSession(
     );
     const short = /backgrounded\W+([0-9a-f]{8})\b/.exec(said)?.[1];
     if (short === undefined) throw new Error(`Claude Code did not say which session it started: ${said.trim()}`);
+    if (id !== undefined && !id.startsWith(short)) {
+      await claude(["stop", short], place.cwd, env).catch(() => {});
+      throw new Error("Claude Code opened a copy instead of the thread's session");
+    }
     const connected = await until(() => {
       id = readdirSync(threads).find((name) => name.startsWith(short));
       return id !== undefined && pidOf(id) !== undefined;
@@ -140,10 +151,9 @@ export async function openSession(
   }
 
   async function end(id: string): Promise<void> {
-    const pid = pidOf(id);
-    if (!alive(pid)) return;
+    // Also when the process is dead: Claude Code restarts a session that was not stopped, and `--resume` then makes a copy.
     await claude(["stop", id.slice(0, 8)], place.cwd, env).catch(() => {});
-    if (!(await until(() => !alive(pid), 10_000))) throw new Error("The earlier Claude Code session does not stop");
+    if (!(await until(() => !alive(pidOf(id)), 10_000))) throw new Error("The earlier Claude Code session does not stop");
   }
 
   function attach(id: string): LiveSession {
@@ -160,7 +170,8 @@ export async function openSession(
         rest = lines.pop()!;
         for (const line of lines) events.onMessage(JSON.parse(line));
       } else if (!alive(pid)) {
-        detach();
+        // Claude Code would restart the session and go on with the turn while bb shows it as ended.
+        leave();
         events.onExit();
       }
     };
@@ -171,6 +182,11 @@ export async function openSession(
       attached = false;
       clearInterval(timer);
       closeSync(out);
+    };
+    const leave = () => {
+      detach();
+      writeFileSync(at(id, "left"), "");
+      spawn("claude", ["stop", id.slice(0, 8)], { cwd: place.cwd, env, detached: true, stdio: "ignore" }).on("error", () => {}).unref();
     };
     return {
       id,
@@ -186,11 +202,7 @@ export async function openSession(
         detach();
         await end(id);
       },
-      leave: () => {
-        detach();
-        writeFileSync(at(id, "left"), "");
-        spawn("claude", ["stop", id.slice(0, 8)], { cwd: place.cwd, env, detached: true, stdio: "ignore" }).on("error", () => {}).unref();
-      },
+      leave,
     };
   }
 }
