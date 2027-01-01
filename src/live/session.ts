@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -12,6 +12,8 @@ export type SessionMessage =
   | { kind: "ready"; pid: number }
   | { kind: "got" }
   | { kind: "taken"; id: string }
+  /** The message did not enter, for example because a hook of the person blocks it. */
+  | { kind: "refused"; why: string }
   | { kind: "turn" }
   | { kind: "text"; item: string; text: string }
   /** Without `input` when the call is not allowed yet: an `ask` or a refusal follows. */
@@ -34,15 +36,12 @@ export type Ask = { tool_name: string; tool_input: Record<string, unknown> };
 export type SessionOrder =
   | { kind: "say"; id: string; text: string; wait: boolean; model?: string; effort?: string }
   | { kind: "stop" }
-  | { kind: "stopHelper"; id: string; about: string }
-  | { kind: "ping" };
+  | { kind: "stopHelper"; id: string; about: string };
 
-export type SessionPlace = { dataDir: string; cwd: string; full: boolean; model?: string; effort?: string; instructions?: string; envVars?: Record<string, string> };
+export type SessionPlace = { dataDir: string; cwd: string; full: boolean; model?: string; effort?: string; instructions?: string; forbidden?: string[]; envVars?: Record<string, string> };
 
 export type LiveSession = {
   id: string;
-  /** Whether Claude was in the middle of a turn when bb came back to the session. */
-  working: boolean;
   tell(order: SessionOrder): void;
   asked(file: string): Ask;
   answer(file: string, decision: { behavior: "allow"; updatedInput?: object } | { behavior: "deny"; message: string }): void;
@@ -101,7 +100,20 @@ function alive(pid: number | undefined): boolean {
   }
 }
 
-/** Starts a session, or returns to `resume`: to the living process if there is one, else from its saved history. */
+/** Whether a process is a Claude Code session. Another program may have got the number of a dead one. */
+function isClaude(pid: number | undefined): boolean {
+  if (!alive(pid)) return false;
+  try {
+    return /claude/i.test(execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Starts a session, or continues `resume` from its saved history. A process that outlived a killed bb is stopped first:
+ * bb would not learn of what it did meanwhile, nor of a permission prompt that waits in it.
+ */
 export async function openSession(
   place: SessionPlace,
   resume: string | undefined,
@@ -116,59 +128,51 @@ export async function openSession(
   const heard = (id: string) => (existsSync(at(id, "out")) ? parse(readFileSync(at(id, "out"), "utf8")) : []);
   const pidOf = (id: string) => heard(id).flatMap((message) => (message.kind === "ready" ? [message.pid] : [])).at(-1);
 
-  let id = resume;
-  let offset = 0;
-  if (id === undefined || !(await answers(id))) {
-    if (id !== undefined) {
-      await end(id);
-      for (const name of ["in", "out", "left"]) rmSync(at(id, name), { force: true });
-    }
-    const said = await claude(
-      id === undefined
-        ? ["--bg", "--plugin-dir", plugin, ...(place.model ? ["--model", place.model] : []),
-          ...(place.effort ? ["--effort", place.effort] : []), ...(place.instructions ? ["--append-system-prompt", place.instructions] : []), "--permission-mode", place.full ? "bypassPermissions" : "acceptEdits"]
-        : ["--bg", "--resume", id],
-      place.cwd,
-      env,
-    );
-    const short = /backgrounded\W+([0-9a-f]{8})\b/.exec(said)?.[1];
-    if (short === undefined) throw new Error(`Claude Code did not say which session it started: ${said.trim()}`);
-    if (id !== undefined && !id.startsWith(short)) {
-      await claude(["stop", short], place.cwd, env).catch(() => {});
-      throw new Error("Claude Code opened a copy instead of the thread's session");
-    }
-    const connected = await until(() => {
-      id = readdirSync(threads).find((name) => name.startsWith(short));
-      return id !== undefined && pidOf(id) !== undefined;
-    }, START_MS);
-    if (!connected) {
-      await claude(["stop", short], place.cwd, env).catch(() => {});
-      throw new Error("Claude Code started, but its session did not connect to bb");
-    }
-  } else {
-    offset = Buffer.byteLength(readFileSync(at(id, "out")));
+  if (resume !== undefined) {
+    await end(resume);
+    if (existsSync(at(resume, ""))) for (const name of readdirSync(at(resume, ""))) rmSync(at(resume, name), { force: true });
+  }
+  const said = await claude(
+    resume === undefined
+      ? [
+        "--bg", "--plugin-dir", plugin, "--permission-mode", place.full ? "bypassPermissions" : "acceptEdits",
+        ...(place.model ? ["--model", place.model] : []),
+        ...(place.effort ? ["--effort", place.effort] : []),
+        ...(place.forbidden?.length ? [`--disallowedTools=${place.forbidden.join(",")}`] : []),
+        ...(place.instructions ? ["--append-system-prompt", place.instructions] : []),
+      ]
+      : ["--bg", "--resume", resume],
+    place.cwd,
+    env,
+  );
+  const short = /backgrounded\W+([0-9a-f]{8})\b/.exec(said)?.[1];
+  if (short === undefined) throw new Error(`Claude Code did not say which session it started: ${said.trim()}`);
+  if (resume !== undefined && !resume.startsWith(short)) {
+    await claude(["stop", short], place.cwd, env).catch(() => {});
+    throw new Error("Claude Code opened a copy instead of the thread's session");
+  }
+  let id: string | undefined;
+  const connected = await until(() => {
+    id = readdirSync(threads).find((name) => name.startsWith(short));
+    return id !== undefined && pidOf(id) !== undefined;
+  }, START_MS);
+  if (!connected) {
+    await claude(["stop", short], place.cwd, env).catch(() => {});
+    throw new Error("Claude Code started, but its session did not connect to bb");
   }
   return attach(id!);
-
-  /** A process may keep the number of a dead one, so the session itself has to answer. */
-  async function answers(id: string): Promise<boolean> {
-    if (existsSync(at(id, "left")) || !alive(pidOf(id))) return false;
-    const got = () => heard(id).filter((message) => message.kind === "got").length;
-    const before = got();
-    appendFileSync(at(id, "in"), `${JSON.stringify({ kind: "ping" } satisfies SessionOrder)}\n`);
-    return until(() => got() > before, 3_000);
-  }
 
   async function end(id: string): Promise<void> {
     // Also when the process is dead: Claude Code restarts a session that was not stopped, and `--resume` then makes a copy.
     await claude(["stop", id.slice(0, 8)], place.cwd, env).catch(() => {});
-    if (!(await until(() => !alive(pidOf(id)), 10_000))) throw new Error("The earlier Claude Code session does not stop");
+    if (!(await until(() => !isClaude(pidOf(id)), 10_000))) throw new Error("The earlier Claude Code session does not stop");
   }
 
   function attach(id: string): LiveSession {
     const pid = pidOf(id)!;
     const out = openSync(at(id, "out"), "r");
     const decoder = new StringDecoder("utf8");
+    let offset = 0;
     let rest = "";
     const read = () => {
       const size = fstatSync(out).size;
@@ -194,12 +198,10 @@ export async function openSession(
     };
     const leave = () => {
       detach();
-      writeFileSync(at(id, "left"), "");
       spawn("claude", ["stop", id.slice(0, 8)], { cwd: place.cwd, env, detached: true, stdio: "ignore" }).on("error", () => {}).unref();
     };
     return {
       id,
-      working: offset > 0 && heard(id).filter(({ kind }) => kind === "turn" || kind === "end").at(-1)?.kind === "turn",
       tell: (order) => appendFileSync(at(id, "in"), `${JSON.stringify(order)}\n`),
       asked: (file) => JSON.parse(readFileSync(at(id, path.basename(file)), "utf8")),
       answer: (file, decision) => {

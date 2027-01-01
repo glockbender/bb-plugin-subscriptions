@@ -90,6 +90,21 @@ describe("stopping", () => {
     expect(sentences(world.api.requests.at(-1)!)).toContain(JSON.stringify('The user stopped the helper "Help"').slice(1, -1));
   });
 
+  it("never takes a message of the person with the report of a stopped helper", async () => {
+    world = await liveWorld((request): Reply => {
+      if (request.text.includes("HELP ME")) return waiting();
+      if (request.text.includes("question")) return { text: ["Answer"] };
+      return request.results.length === 0 ? { tool: "Agent", input: { description: "Help", prompt: "HELP ME", subagent_type: "general-purpose" } } : { text: ["Meanwhile"] };
+    });
+    const thread = await world.start();
+    await world.say(thread, "delegate it");
+    await started(world);
+    await world.boundary();
+    const familyId = world.deltas().find((delta) => delta.item?.type === "backgroundTask")!.item.familyId;
+    await Promise.all([world.request("thread/backgroundTask/stop", { threadId: "one", providerThreadId: thread, familyId }), world.say(thread, "question")]);
+    await until("the answer", () => world.text().includes("Answer"));
+  });
+
   it("says nothing of an interruption when nothing works", async () => {
     world = await liveWorld(() => ({ text: ["Hello"] }));
     const thread = await world.start();

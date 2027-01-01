@@ -9,7 +9,7 @@
           {
             "type": "command",
             "timeout": 86400,
-            "command": "d=\"${CLAUDE_PLUGIN_ROOT}/../threads/$CLAUDE_CODE_SESSION_ID\"; f=$(mktemp \"$d/ask.XXXXXX\") && cat > \"$f\" && printf '{\"kind\":\"ask\",\"file\":\"%s\"}\\n' \"${f##*/}\" >> \"$d/out\"; until [ -f \"$f.answer\" ]; do sleep 0.2; done; cat \"$f.answer\""
+            "command": "d=\"${CLAUDE_PLUGIN_ROOT}/../threads/$CLAUDE_CODE_SESSION_ID\"; f=$(mktemp \"$d/ask.XXXXXX\") && cat > \"$f\" && printf '{\"kind\":\"ask\",\"file\":\"%s\"}\\n' \"${f##*/}\" >> \"$d/out\" && while [ -f \"$f\" ] && ! [ -f \"$f.answer\" ]; do sleep 0.2; done && cat \"$f.answer\" || echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"deny\",\"message\":\"The permission prompt did not reach bb\"}}}'"
           }
         ]
       }
