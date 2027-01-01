@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "imports": {
+    "#session-plugin": "./claude-plugin/hooks/register.ts"
+  },
   "description": "Choose which Claude or Codex subscription a bb thread runs on",
   "license": "MIT",
   "engines": {
@@ -21,6 +24,7 @@
   },
   "scripts": {
     "test": "vitest run",
+    "test:live": "LIVE=1 vitest run",
     "typecheck": "tsc --noEmit",
     "build": "bb plugin build"
   },

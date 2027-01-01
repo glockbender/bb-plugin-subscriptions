@@ -1,0 +1,5 @@
+{
+  "name": "bb-thread",
+  "version": "0.1.0",
+  "description": "Connects this session to its bb thread"
+}
