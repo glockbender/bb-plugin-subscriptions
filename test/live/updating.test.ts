@@ -47,7 +47,7 @@ describe.skipIf(!before)("the desktop app updates Claude Code under a thread", (
     await world.boundary();
     updateApp(program);
     world.restart();
-    expect(await world.resume(thread)).toBe(thread);
+    expect(await world.resume(thread, "one", { disallowedTools: ["Write"] })).toBe(thread);
     await world.say(thread, "which colour?");
     await world.boundary();
     expect(askedBy()).toEqual([then, now]);

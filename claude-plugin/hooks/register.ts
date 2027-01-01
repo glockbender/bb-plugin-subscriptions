@@ -5,6 +5,8 @@ import type { EngineInterface, Register } from "claude-code";
 // The engine accepts `$` only in functions declared at the top level of the module.
 
 let out: any;
+let folder: string;
+let knownIdle = false;
 let running: string | undefined;
 let waiting = 0;
 let stopNext = false;
@@ -36,16 +38,31 @@ async function tellText($: EngineInterface, item: string, text: string) {
 
 async function connect($: EngineInterface) {
   const env = await $.process.hookEnv();
-  const folder = `${env.CLAUDE_PLUGIN_ROOT}/../threads/${env.CLAUDE_CODE_SESSION_ID}`;
-  // Each order gets one `got`, so after a reload of this module the orders already carried out are not repeated.
+  folder = `${env.CLAUDE_PLUGIN_ROOT}/../threads/${env.CLAUDE_CODE_SESSION_ID}`;
+  // Older modules had no claims. Any order in their input may already have run.
   const { stdout } = await $.process.run([
     "/bin/sh", "-c",
-    `umask 077; mkdir -p "$0" && : >> "$0/in" && : >> "$0/out" && grep -c '^{"kind":"got"' "$0/out"`,
+    `set -e; umask 077; mkdir -p "$0"; cd "$0"; : >> in; : >> out
+      if [ ! -f base ]; then
+        if [ -s out ]; then wc -l < in > base; else echo 0 > base; fi
+      fi
+      if [ -n "$(tail -c 1 out)" ]; then echo >> out; fi
+      n=$(cat base)
+      while [ -f "order.$((n+1))" ]; do n=$((n+1)); done
+      echo "$n"
+      grep -E '^[{]"kind":"(turn|end)"' out | tail -n 1`,
     folder,
   ]);
+  const [count, last] = stdout.trim().split("\n");
+  const through = Number(count);
+  if (!Number.isSafeInteger(through) || !count) throw new Error("Could not read the orders already handled");
+  // bb reads the same lines, so the two cannot disagree on whether a turn runs.
+  const turn = last && JSON.parse(last);
+  knownIdle = turn?.kind !== "turn";
+  running = knownIdle ? undefined : turn.id;
   out = (await $.process.open({ argv: ["/bin/sh", "-c", 'exec cat >> "$0"', `${folder}/out`] })).token;
-  void listen($, `${folder}/in`, Number(stdout) + 1);
-  await tell($, { kind: "ready", pid: Number(env.CLAUDE_PID), version: (await $.session.version()).version });
+  await tell($, { kind: "ready", pid: Number(env.CLAUDE_PID), version: (await $.session.version()).version, through });
+  void listen($, `${folder}/in`, through + 1);
 }
 
 async function listen($: EngineInterface, file: string, from: number) {
@@ -54,23 +71,29 @@ async function listen($: EngineInterface, file: string, from: number) {
     if (stream !== "stdout") continue;
     const lines = (rest + text).split("\n");
     rest = lines.pop()!;
-    for (const line of lines) {
-      await tell($, { kind: "got" });
-      void obey($, JSON.parse(line));
+    for (const text of lines) {
+      const line = from++;
+      // Claim before submitting, even if an old listener is still winding down.
+      const { stdout } = await $.process.run(["/bin/sh", "-c", 'set -C; : > "$0" && echo claimed', `${folder}/order.${line}`]);
+      if (stdout.trim() !== "claimed") continue;
+      const order = JSON.parse(text);
+      if (order.kind === "sync") await tell($, { kind: "got", line, file: order.file });
+      void obey($, order, line);
     }
   }
 }
 
-async function obey($: EngineInterface, order: any) {
+async function obey($: EngineInterface, order: any, line: number) {
   if (order.kind === "say") {
     changed = { ...(order.model && { model: order.model }), ...(order.effort && { effort: order.effort }) };
     waiting++;
     try {
       // `wait: false` lets the message into the running turn, after the command under way.
       const answer = await $.prompt.submit({ text: order.text, asUser: true, wait: order.wait });
-      await tell($, answer.drop === undefined ? { kind: "taken", id: order.id } : { kind: "refused", why: answer.drop });
-    } catch (error) {
-      await tell($, { kind: "refused", why: String(error) });
+      await tell($, answer.drop === undefined ? { kind: "taken", line, id: order.id } : { kind: "refused", line, why: answer.drop });
+    } catch {
+      // A broken receipt pipe does not mean that Claude refused the message.
+      await tell($, { kind: "uncertain", line }).catch(() => {});
     } finally {
       waiting--;
     }
@@ -83,10 +106,20 @@ async function obey($: EngineInterface, order: any) {
     if (answer.deny !== undefined || answer.isError) stopped.delete(order.id);
   }
   if (order.kind === "stop") {
-    if (running !== undefined) await $.turn.abort({ turnId: running });
+    if (running !== undefined) {
+      try {
+        await $.turn.abort({ turnId: running });
+      } catch (error) {
+        // The turn is over, and a reload kept its end from bb. Any other error leaves the stop unconfirmed.
+        if (!/no turn is running/.test(String(error))) throw error;
+        running = undefined;
+        knownIdle = true;
+        await tell($, { kind: "idle" });
+      }
+    }
     else if (waiting > 0) stopNext = true;
     // bb may still wait for an end that did not reach it.
-    else await tell($, { kind: "idle" });
+    else if (knownIdle) await tell($, { kind: "idle" });
   }
 }
 
@@ -123,7 +156,8 @@ export const register: Register = (on) => {
       return started;
     }
     running = e.turnId;
-    await tell($, { kind: "turn" });
+    knownIdle = false;
+    await tell($, { kind: "turn", id: e.turnId });
     const started = await next(e);
     if (stopNext) {
       stopNext = false;
@@ -175,6 +209,8 @@ export const register: Register = (on) => {
     if (e.turnId === hushed) hushed = undefined;
     else if (e.agentId === undefined) {
       running = undefined;
+      knownIdle = true;
+      // First of all: a plugin file changed during the turn is reloaded now, and this hook may not get further.
       // Without the answer: the engine may refuse to pass it on, and then bb would wait for this end forever.
       await tell($, { kind: "end", reason: e.reason });
     } else await tell($, { kind: "helperEnd", id: e.agentId, reason: e.reason });

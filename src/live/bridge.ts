@@ -25,6 +25,7 @@ import {
 import { ZodError } from "zod";
 import { helper, shown, type Shown } from "./items.js";
 import { MODELS } from "./models.js";
+import { accessOf, ACCESS_CHANGED } from "./access.js";
 import { openSession, type LiveSession, type SessionMessage, type SessionPlace } from "./session.js";
 import checked from "./checked.json" with { type: "json" };
 
@@ -33,22 +34,23 @@ type Thread = {
   /** Absent after the session's process died. */
   session?: LiveSession;
   providerThreadId: string;
-  /** Messages that were sent and have not reached Claude yet. */
-  sent: number;
+  /** A message started a turn that Claude has not opened yet. */
+  starting: boolean;
   working: boolean;
   text: string | null;
   tools: Map<string, Shown & { tool: string; input?: Record<string, unknown> }>;
   /** Calls that are not allowed yet, by id, with the tool's name. */
   undecided: Map<string, string>;
+  prompts: Map<string, { deny(): void; synced?: () => void }>;
   /** What the helpers at work do, by id. */
   helpers: Map<string, string>;
   /** Whether bb may put a permission prompt to the person. */
   mayAsk: boolean;
   spent: Tokens;
-  /** Ends a turn that failed, once the reason is known. */
-  fail?: (reason?: string) => void;
+  failure?: string;
+  timer?: ReturnType<typeof setTimeout>;
   /** Called at the end of the turn. */
-  ended: (() => void)[];
+  ended: ((confirmed: boolean) => void)[];
 };
 
 const STOP_MS = 10_000;
@@ -85,8 +87,10 @@ class BridgeError extends Error {
 export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (line: string) => void }) {
   const io = createBridgeIo<Record<string, unknown>>({ write });
   const threads = new Map<string, Thread>();
+  const opening = new Set<string>();
   const answers = new Map<unknown, (answer: { result?: unknown; error?: unknown }) => void>();
   let requests = 0;
+  let closed = false;
 
   const notify = (method: string, params: object) => io.send({ jsonrpc: "2.0", method, params });
   const emit = (threadId: string, ...deltas: ThreadDelta[]) =>
@@ -125,13 +129,24 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     });
   }
 
+  function abandonPrompts(thread: Thread) {
+    for (const prompt of thread.prompts.values()) prompt.deny();
+  }
+
   function endTurn(threadId: string, thread: Thread, status: "completed" | "failed" | "interrupted", message?: string) {
+    if (!thread.working && !thread.starting) return;
+    const confirmed = thread.working;
+    thread.starting = false;
+    clearTimeout(thread.timer);
+    thread.timer = undefined;
+    thread.failure = undefined;
     closeText(threadId, thread);
     thread.undecided.clear();
+    abandonPrompts(thread);
     for (const id of [...thread.tools.keys()]) closeTool(threadId, thread, id, "interrupted", "");
     thread.working = false;
     emit(threadId, { kind: "turn.boundary", status, ...(message === undefined ? {} : { error: { message } }) });
-    for (const ended of thread.ended.splice(0)) ended();
+    for (const ended of thread.ended.splice(0)) ended(confirmed);
   }
 
   function endHelper(threadId: string, thread: Thread, id: string, as: "completed" | "failed" | "stopped") {
@@ -146,26 +161,31 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
   }
 
   function failTurn(threadId: string, thread: Thread) {
-    thread.fail = (reason) => {
-      clearTimeout(timer);
-      thread.fail = undefined;
-      endTurn(threadId, thread, "failed", reason || "Claude could not answer");
-    };
-    const timer = setTimeout(thread.fail, REASON_MS);
+    endTurn(threadId, thread, "failed", thread.failure || "Claude could not answer");
   }
 
   function hear(threadId: string, thread: Thread, message: SessionMessage) {
     switch (message.kind) {
+      case "got":
+        if (message.file !== undefined) thread.prompts.get(message.file)?.synced?.();
+        return;
+      case "damaged":
+        return emit(threadId, { kind: "provider.warning", summary: "A damaged Claude Code event was skipped", details: "Part of this thread may be missing." });
+      case "uncertain": {
+        const summary = "The message may not have arrived";
+        const details = "Check what Claude did before sending it again.";
+        if (!thread.starting) return emit(threadId, { kind: "provider.warning", summary, details });
+        return endTurn(threadId, thread, "failed", `${summary}. ${details}`);
+      }
       case "taken":
-        thread.sent--;
         return emit(threadId, { kind: "input.accepted", clientRequestId: message.id as never });
       case "refused":
-        thread.sent--;
         // Into a running turn it did not enter, and that turn goes on.
-        if (thread.working) return emit(threadId, { kind: "provider.warning", summary: "The message was not sent", details: message.why });
+        if (!thread.starting) return emit(threadId, { kind: "provider.warning", summary: "The message was not sent", details: message.why });
         return endTurn(threadId, thread, "failed", `The message was not sent: ${message.why}`);
       case "turn":
-        thread.fail?.();
+        if (thread.timer) failTurn(threadId, thread);
+        thread.starting = false;
         thread.working = true;
         return emit(threadId, { kind: "turn.open" });
       case "text":
@@ -176,7 +196,10 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
         });
       case "tool":
         closeText(threadId, thread);
-        if (message.input === undefined) return void thread.undecided.set(message.id, message.tool);
+        if (message.input === undefined) {
+          if (!thread.tools.has(message.id)) thread.undecided.set(message.id, message.tool);
+          return;
+        }
         // The id comes first. A call that is no longer undecided is in bb already, by its permission prompt or its end.
         if (thread.undecided.has(message.id)) openTool(threadId, thread, message.id, message.tool, message.input);
         return;
@@ -194,17 +217,22 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       case "ask":
         return void ask(threadId, thread, message.file);
       case "end":
-        return message.reason === "aborted"
-          ? endTurn(threadId, thread, "interrupted")
-          : message.reason === "answer"
-            ? endTurn(threadId, thread, "completed")
-            : failTurn(threadId, thread);
-      case "idle":
-        if (thread.working) return endTurn(threadId, thread, "interrupted");
-        for (const ended of thread.ended.splice(0)) ended();
+        if (!thread.working || thread.timer) return;
+        if (message.reason === "aborted") return endTurn(threadId, thread, "interrupted");
+        if (message.reason === "answer") return endTurn(threadId, thread, "completed");
+        if (thread.failure) return failTurn(threadId, thread);
+        abandonPrompts(thread);
+        thread.timer = setTimeout(() => failTurn(threadId, thread), REASON_MS);
         return;
+      case "idle":
+        // Only a turn already seen in bb can have lost its end.
+        if (thread.timer || !thread.working) return;
+        return endTurn(threadId, thread, "interrupted");
       case "failure":
-        return thread.fail?.(message.about.last_assistant_message ?? message.about.error_details ?? message.about.error);
+        if (!thread.working) return;
+        thread.failure = message.about.last_assistant_message ?? message.about.error_details ?? message.about.error ?? undefined;
+        if (thread.timer) failTurn(threadId, thread);
+        return;
       case "usage": {
         const last = tokensOf(message.usage);
         thread.spent = sum(thread.spent, last);
@@ -216,18 +244,41 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
   /** Puts a permission prompt of Claude Code to the person in bb. Only an explicit yes allows the call. */
   async function ask(threadId: string, thread: Thread, file: string) {
     const session = thread.session!;
-    const { tool_name: tool, tool_input: input } = session.asked(file);
+    const prompt = {
+      deny: () => answer({ behavior: "deny", message: "The turn ended before the user answered" }),
+      synced: undefined as (() => void) | undefined,
+    };
+    function answer(decision: Parameters<LiveSession["answer"]>[1]) {
+      if (thread.prompts.get(file) !== prompt) return;
+      thread.prompts.delete(file);
+      prompt.synced?.();
+      session.answer(file, decision);
+    }
+    thread.prompts.set(file, prompt);
+    if (thread.timer || (!thread.working && !thread.starting)) return prompt.deny();
+    const { tool_name: tool, tool_input: input, tool_use_id: id } = session.asked(file);
     // Where an organization manages Claude Code, the input of a call that has to ask never comes with the call itself.
     // Elsewhere it does, so the call is in bb before its prompt.
-    const asking = JSON.stringify(input);
-    const call = () =>
-      [...thread.tools].find(([, known]) => known.tool === tool && JSON.stringify(known.input) === asking)?.[0]
-      ?? [...thread.undecided].find(([, name]) => name === tool)?.[0];
-    // The prompt and the call come from two processes, in either order.
-    for (const end = Date.now() + 1_000; call() === undefined && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
-    const itemId = call() ?? file;
-    if (tool === "AskUserQuestion") return session.answer(file, await answerTo(threadId, session, itemId, tool, input));
-    const { item, presentation } = openTool(threadId, thread, itemId, tool, input);
+    let match = id;
+    if (id === undefined) {
+      // The hook can overtake a call id. The reply through the same pipe as the id cannot.
+      const synced = await new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => resolve(false), 2_000);
+        prompt.synced = () => { clearTimeout(timer); resolve(true); };
+        session.tell({ kind: "sync", file });
+      });
+      if (thread.prompts.get(file) !== prompt) return;
+      const asking = JSON.stringify(input);
+      const known = [...thread.tools].filter(([, call]) => call.tool === tool && JSON.stringify(call.input) === asking);
+      const candidates = known.length ? known : [...thread.undecided].filter(([, name]) => name === tool);
+      if (synced && candidates.length === 1) match = candidates[0]![0];
+    }
+    const itemId = match ?? file;
+    // When several calls fit, show the prompt on its own. Only the result can name the row by id.
+    const { item, presentation } = match === undefined
+      ? shown(itemId, tool, input, thread.place.cwd)
+      : openTool(threadId, thread, itemId, tool, input);
+    if (tool === "AskUserQuestion") return answer(await answerTo(threadId, session, input));
     const subject =
       item.type === "command" ? { kind: "command", itemId, command: item.command, cwd: item.cwd, actions: [{ type: "unknown", command: item.command }], sessionGrant: null }
       : item.type === "fileChange" ? { kind: "file_change", itemId, writeScope: null, sessionGrant: null }
@@ -242,11 +293,10 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
         allowed = (answer as { decision?: string } | undefined)?.decision === "allow_once";
       } catch {}
     }
-    session.answer(file, allowed ? { behavior: "allow" } : { behavior: "deny", message: "The user did not allow this call" });
+    answer(allowed ? { behavior: "allow" } : { behavior: "deny", message: "The user did not allow this call" });
   }
 
-  async function answerTo(threadId: string, session: LiveSession, itemId: string, tool: string, input: Record<string, unknown>) {
-    openTool(threadId, threads.get(threadId)!, itemId, tool, input);
+  async function answerTo(threadId: string, session: LiveSession, input: Record<string, unknown>) {
     const questions = input.questions as { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string }[] }[];
     const answer = (await request(BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest, {
       threadId, providerThreadId: session.id, turnId: null,
@@ -289,22 +339,40 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
 
   async function open(threadId: string, place: SessionPlace, resume?: string) {
     const old = threads.get(threadId);
-    const thread: Thread = old ?? { place, providerThreadId: resume ?? "", sent: 0, working: false, text: null, tools: new Map(), undecided: new Map(), helpers: new Map(), mayAsk: false, spent: NOTHING, ended: [] };
+    if (opening.has(threadId) || old?.session) throw new Error("This thread already has a session or is opening one.");
+    opening.add(threadId);
+    try {
+      return await connect(threadId, place, resume);
+    } finally {
+      opening.delete(threadId);
+    }
+  }
+
+  async function connect(threadId: string, place: SessionPlace, resume?: string) {
+    const thread: Thread = threads.get(threadId) ?? { place, providerThreadId: resume ?? "", starting: false, working: false, text: null, tools: new Map(), undecided: new Map(), prompts: new Map(), helpers: new Map(), mayAsk: false, spent: NOTHING, ended: [] };
     thread.session = await openSession(place, resume, {
       onMessage: (message) => hear(threadId, thread, message),
       onExit: () => {
         thread.session = undefined;
         endHelpers(threadId, thread);
-        if (!thread.working && thread.sent === 0) return;
-        thread.sent = 0;
         endTurn(threadId, thread, "failed", "The Claude Code session stopped. The next message starts it again.");
       },
     });
-    threads.set(threadId, thread);
-    const providerThreadId = (thread.providerThreadId = thread.session.id);
-    notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, { threadId, providerThreadId });
-    warnOfVersion(threadId, thread.session.version);
-    return { providerThreadId };
+    try {
+      if (closed) throw new Error("The bridge closed while the session was starting.");
+      const providerThreadId = thread.session.id;
+      warnOfVersion(threadId, thread.session.version);
+      notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, { threadId, providerThreadId });
+      thread.place = place;
+      thread.providerThreadId = providerThreadId;
+      threads.set(threadId, thread);
+      return { providerThreadId };
+    } catch (error) {
+      const session = thread.session;
+      thread.session = undefined;
+      await session.stop();
+      throw error;
+    }
   }
 
   function threadOf(threadId: string): Thread & { session: LiveSession } {
@@ -317,32 +385,34 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     { threadId, input, clientRequestId, options }: ReturnType<typeof turnStartParamsSchema.parse>,
     wait: boolean,
   ) {
-    const died = threads.get(threadId);
-    if (died !== undefined && died.session === undefined) await open(threadId, died.place, died.providerThreadId);
+    const current = threads.get(threadId);
+    if (current && (options.permissionMode === "full") !== current.place.full) throw new Error(ACCESS_CHANGED);
+    if (current && !current.session) await open(threadId, current.place, current.providerThreadId);
     const thread = threadOf(threadId);
     const text = input.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
-    // The mode belongs to the running process, and going on in a wider one than bb shows would be wrong.
-    if ((options.permissionMode === "full") !== thread.place.full) {
-      throw new BridgeError(BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Claude keeps the access a thread was started with. Start a new thread to change it.");
-    }
     if (options.envVars !== undefined && (options.envVars[PROFILE] ?? "") !== (thread.place.envVars?.[PROFILE] ?? "")) {
       throw new BridgeError(BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "This thread runs on another subscription than the one chosen now, so the message was not sent.");
     }
     thread.mayAsk = options.permissionEscalation === "ask";
-    thread.sent++;
     thread.session.tell({ kind: "say", id: clientRequestId, text, wait,
       ...(options.model !== thread.place.model ? { model: options.model } : {}),
       ...(options.reasoningLevel !== thread.place.effort ? { effort: options.reasoningLevel } : {}),
     });
+    if (!thread.working) thread.starting = true;
     return {};
   }
 
   /** Ends the turn and leaves its commands working. bb learns of the end before the promise settles. */
   async function interrupt(thread: Thread & { session: LiveSession }) {
-    if (!thread.working && thread.sent === 0) return;
+    if (!thread.working && !thread.starting) return;
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new BridgeError(BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT, "Claude did not stop")), STOP_MS);
-      thread.ended.push(() => (clearTimeout(timer), resolve()));
+      const failed = () => reject(new BridgeError(BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT, "Claude did not stop or could not confirm it"));
+      const timer = setTimeout(failed, STOP_MS);
+      thread.ended.push(confirmed => {
+        clearTimeout(timer);
+        if (confirmed) resolve();
+        else failed();
+      });
       thread.session.tell({ kind: "stop" });
     });
   }
@@ -384,8 +454,13 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     [BRIDGE_REQUEST_METHODS.threadResume]: async (raw) => {
       const params = threadResumeParamsSchema.parse(raw);
       // After an interruption bb resumes a thread whose session this bridge still holds.
-      if (threads.get(params.threadId)?.session?.id === params.providerThreadId) return { providerThreadId: params.providerThreadId };
-      return open(params.threadId, placeOf(params), params.providerThreadId);
+      const current = threads.get(params.threadId);
+      const place = placeOf(params);
+      if (current?.session?.id === params.providerThreadId) {
+        if (accessOf(current.place) !== accessOf(place)) throw new Error(ACCESS_CHANGED);
+        return { providerThreadId: params.providerThreadId };
+      }
+      return open(params.threadId, place, params.providerThreadId);
     },
     [BRIDGE_REQUEST_METHODS.turnStart]: (raw) => say(turnStartParamsSchema.parse(raw), true),
     [BRIDGE_REQUEST_METHODS.turnSteer]: async (raw) => {
@@ -402,6 +477,8 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       if (intent === "interrupt") await interrupt(threadOf(threadId));
       else {
         threads.delete(threadId);
+        clearTimeout(thread.timer);
+        abandonPrompts(thread);
         endHelpers(threadId, thread);
         await thread.session.stop();
       }
@@ -442,7 +519,12 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
   return {
     handleLine: createBridgeLineHandler({ handleParsedMessage: (message) => void handle(message as never) }),
     close() {
-      for (const { session } of threads.values()) session?.leave();
+      closed = true;
+      for (const thread of threads.values()) {
+        clearTimeout(thread.timer);
+        abandonPrompts(thread);
+        thread.session?.leave();
+      }
       threads.clear();
     },
   };
