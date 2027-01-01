@@ -47,11 +47,11 @@ async function connect($: EngineInterface) {
         if [ -s out ]; then wc -l < in > base; else echo 0 > base; fi
       fi
       if [ -n "$(tail -c 1 out)" ]; then echo >> out; fi
-      echo $(($(cat owner 2>/dev/null || echo 0) + 1)) > owner
+      owner="$$.$(date +%s)"; echo "$owner" > owner
       n=$(cat base)
       while [ -f "order.$((n+1))" ]; do n=$((n+1)); done
-      echo "$n"; cat owner
-      grep -E '^[{]"kind":"(turn","id|end","reason)":"[^"]*"[}]$' out | tail -n 1`,
+      echo "$n"; echo "$owner"
+      grep -E '^[{]"kind":"(turn","id|end","reason)":"[^"\\\\]*"[}]$' out | tail -n 1`,
     folder,
   ]);
   const [count, owner, last] = stdout.trim().split("\n");

@@ -261,3 +261,16 @@ it.each([
   expect(deltas("turn.boundary")).toMatchObject([{ status: "completed" }]);
   expect(deltas("provider.warning")).toHaveLength(1);
 });
+
+it("does not take the late end of a lost turn for the end of a newer one", async () => {
+  const { hear, send, options, deltas } = await start({}, false);
+  hear({ kind: "damaged" });
+  hear({ kind: "uncertain", line: 1 });
+  send({ id: 3, method: "turn/start", params: {
+    threadId: "one", providerThreadId: "session", input: [{ type: "text", text: "next", mentions: [] }],
+    clientRequestId: "creq_zzzzzzzzzc", options,
+  } });
+  await new Promise(resolve => setImmediate(resolve));
+  hear({ kind: "end", reason: "answer" });
+  expect(deltas("turn.boundary")).toMatchObject([{ status: "failed" }]);
+});

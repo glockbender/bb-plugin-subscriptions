@@ -123,7 +123,7 @@ it("leaves the orders to the newest module", async context => {
   expect(events().some(e => e.kind === "idle")).toBe(false);
 });
 
-it.each(['{"kind":"turn","id":"ne', '{"kind":"end","rea'])("looks for the last whole turn line after %s", async torn => {
+it.each(['{"kind":"turn","id":"ne', '{"kind":"end","rea', '{"kind":"turn","id":"a\\q"}'])("looks for the last whole turn line after %s", async torn => {
   const context = { onTestFinished } as TestContext;
   const { load, order, abort, out } = session(context);
   const fire = await load();
