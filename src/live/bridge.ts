@@ -199,6 +199,10 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
           : message.reason === "answer"
             ? endTurn(threadId, thread, "completed")
             : failTurn(threadId, thread);
+      case "idle":
+        if (thread.working) return endTurn(threadId, thread, "interrupted");
+        for (const ended of thread.ended.splice(0)) ended();
+        return;
       case "failure":
         return thread.fail?.(message.about.last_assistant_message ?? message.about.error_details ?? message.about.error);
       case "usage": {

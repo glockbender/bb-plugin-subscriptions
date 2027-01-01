@@ -65,6 +65,24 @@ describe("a command that needs permission", () => {
     expect(world.text()).toEqual(["Done"]);
   });
 
+  it.each([
+    ["in pieces", ["I did not run ", "echo made", " > made; ", "(exit 0)", "."], `I did not run ${command}.`],
+    ["in one piece", [`I did not run ${command}.`], expect.stringContaining("repeats a call you did not allow")],
+  ])("ends the turn after a no when Claude's answer repeats the command %s", async (_how, text, shown) => {
+    world = await liveWorld((request): Reply =>
+      request.text.includes("again") ? { text: ["Back"] }
+      : request.results.length === 0 ? { tool: "Bash", input: { command, description: "Make" } } : { text });
+    const thread = await world.start();
+    await world.say(thread, "make it");
+    world.send({ id: (await world.prompt()).id, result: { decision: "deny" } });
+    expect(await world.boundary()).toMatchObject({ status: "completed" });
+    expect(made()).toBe(false);
+    expect(world.text().join("")).toEqual(shown);
+    await world.say(thread, "again");
+    expect(await world.boundary(2)).toMatchObject({ status: "completed" });
+    expect(world.text().at(-1)).toBe("Back");
+  });
+
   it("does not run when bb cannot ask", async () => {
     world = await wantsCommand();
     await world.say(await world.start("one", DENY), "make it", DENY);
