@@ -65,6 +65,8 @@ Code plugin inside it ([claude-plugin](claude-plugin)).
 
 - The answer comes as it is written; commands are shown with their results.
 - A message sent while Claude works joins the turn after the command under way.
+- If the connection restarts before Claude confirms a message, bb warns you and
+  does not send it again. Check what Claude did before you resend it.
 - Stopping ends the turn. Commands and helpers (subagents) that Claude started go on,
   and Claude answers by itself when they end. A helper goes on using up the limit.
 - Each helper stands in bb's list of background agents above the message box and can be
@@ -76,6 +78,10 @@ Code plugin inside it ([claude-plugin](claude-plugin)).
   Code. Deny rules hold in every mode.
   After a no, bb can show a note in place of a part of the answer that repeats the call: Claude Code
   does not always let a plugin pass it on.
+- A thread keeps its original access and list of forbidden tools. Start a new
+  thread to change either. For older threads without a record of these settings,
+  bb cannot check which restrictions Claude kept. It only resumes them if you
+  already chose full access with no forbidden tools.
 - When bb quits, the session is stopped. The next message continues it with the same
   history. After a crash of bb the session works on unseen until you open the thread; then
   it is stopped with its commands and helpers, and the thread goes on from its history.

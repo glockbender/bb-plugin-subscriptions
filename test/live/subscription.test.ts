@@ -51,7 +51,7 @@ it("a tool that bb forbids is not there, also after bb was closed", async () => 
   await world.say(thread, "hello");
   await world.boundary();
   world.restart();
-  await world.resume(thread);
+  await world.resume(thread, "one", { disallowedTools: ["Write", "WebFetch"] });
   await world.say(thread, "hello again");
   await world.boundary();
   expect(world.api.requests).toHaveLength(2);

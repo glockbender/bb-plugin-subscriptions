@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { openSession } from "../src/live/session.js";
 import { claudeProgram, desktopCodex } from "../src/program.js";
 
 let home: string;
@@ -26,6 +27,13 @@ function desktop(version: string, { complete = true } = {}): void {
 
 const data = () => path.join(home, "data");
 const claude = (env: NodeJS.ProcessEnv = {}) => claudeProgram({ HOME: home, ...env }, data());
+
+it("the trust command keeps the default profile even in a terminal set to another one", async () => {
+  const program = put("untrusted", "#!/bin/sh\necho 'not trusted' >&2\nexit 1\n");
+  await expect(openSession({
+    cwd: home, dataDir: data(), full: false, envVars: { CLAUDE_CONFIG_DIR: "", BB_CLAUDE_CODE_EXECUTABLE: program },
+  }, undefined, { onMessage() {}, onExit() {} })).rejects.toThrow("CLAUDE_CONFIG_DIR='' claude");
+});
 
 it("Claude is the newest complete one of the desktop app", () => {
   desktop("2.1.99");

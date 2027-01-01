@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Reply } from "./fake-anthropic.js";
 import { go, started, sentences, waiting, type World } from "./helpers.js";
@@ -126,4 +126,38 @@ describe("stopping", () => {
     await world.stop(thread);
     expect(world.kinds("turn.boundary")).toHaveLength(1);
   });
+});
+
+// Claude Code puts off a reload to the end of the turn, just when the module has to tell bb about that end.
+it.each(["completed", "interrupted"])("bb learns that a turn was %s when the module reloads at its end", async (status) => {
+  const rest = door();
+  world = await liveWorld(() => ({ text: ["One", "Two"], hold: rest.passed }));
+  const thread = await world.start();
+  await world.say(thread, "first");
+  await until("the first part", () => world.text()[0]);
+  const ready = () => readFileSync(world.at(`data/threads/${thread}/out`), "utf8").match(/"kind":"ready"/g)?.length ?? 0;
+  const before = ready();
+  appendFileSync(world.at("data/claude-plugin/hooks/register.ts"), "\n// Changed during an answer.\n");
+  if (status === "interrupted") await world.stop(thread);
+  rest.open();
+  expect(await world.boundary()).toMatchObject({ status });
+  await until("the module to reconnect", () => ready() > before);
+  await world.say(thread, "second");
+  expect(await world.boundary(2)).toMatchObject({ status: "completed" });
+  expect(world.api.requests).toHaveLength(2);
+});
+
+it("Stop ends a turn whose end was lost in a reload", async () => {
+  world = await liveWorld(() => ({ text: ["Hello"] }));
+  const thread = await world.start();
+  await world.say(thread, "first");
+  await world.boundary();
+  const out = world.at(`data/threads/${thread}/out`);
+  appendFileSync(out, '{"kind":"turn","id":"over"}\n');
+  const ready = () => readFileSync(out, "utf8").match(/"kind":"ready"/g)?.length ?? 0;
+  const before = ready();
+  appendFileSync(world.at("data/claude-plugin/hooks/register.ts"), "\n// Changed.\n");
+  await until("the module to reconnect", () => ready() > before);
+  await world.stop(thread);
+  expect(await world.boundary(2)).toMatchObject({ status: "interrupted" });
 });

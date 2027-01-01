@@ -3,41 +3,49 @@ import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, 
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { experimental_buildProviderCliEnv as cliEnv } from "@get-bb/plugin-sdk/provider-bridge";
+import { z } from "zod";
+import { accessOf, ACCESS_CHANGED } from "./access.js";
 import { claudeProgram } from "../program.js";
 import hooks from "../../claude-plugin/hooks/hooks.json" with { type: "json" };
 import manifest from "../../claude-plugin/.claude-plugin/plugin.json" with { type: "json" };
 import source from "#session-plugin" with { type: "text" };
 
-/** What the plugin inside the session says. */
-export type SessionMessage =
-  | { kind: "ready"; pid: number; version: string }
-  | { kind: "got" }
-  | { kind: "taken"; id: string }
-  /** The message did not enter, for example because a hook of the person blocks it. */
-  | { kind: "refused"; why: string }
-  | { kind: "turn" }
-  | { kind: "text"; item: string; text: string }
-  /** Without `input` when the call is not allowed yet: an `ask` or a refusal follows. */
-  | { kind: "tool"; id: string; tool: string; input?: Record<string, unknown> }
-  | { kind: "toolEnd"; id: string; failed: boolean; text: string }
-  /** What one request cost, as the API counts it. */
-  | { kind: "usage"; usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } }
-  /** Comes from Claude Code's StopFailure hook, before or after the `end` it explains. */
-  | { kind: "failure"; about: { error?: string; error_details?: string; last_assistant_message?: string } }
-  /** A helper (subagent) began or ended a turn of its own. */
-  | { kind: "helper"; id: string; about: string }
-  | { kind: "helperEnd"; id: string; reason: string }
-  | { kind: "ask"; file: string }
-  | { kind: "end"; reason: "answer" | "aborted" | "refusal" | "error" }
-  /** The answer to a `stop` when no turn runs. */
-  | { kind: "idle" };
+const line = z.int().positive();
+const id = z.string();
+const event = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("ready"), pid: z.int().positive(), version: z.string(), through: z.int().nonnegative().optional() }),
+  z.object({ kind: z.literal("uncertain"), line }),
+  z.object({ kind: z.literal("damaged") }),
+  z.object({ kind: z.literal("got"), line, file: z.string().optional() }),
+  z.object({ kind: z.literal("taken"), line, id }),
+  z.object({ kind: z.literal("refused"), line, why: z.string() }),
+  z.object({ kind: z.literal("turn"), id: id.optional() }),
+  z.object({ kind: z.literal("text"), item: z.string(), text: z.string() }),
+  // A call that needs permission may have no input here until the person answers.
+  z.object({ kind: z.literal("tool"), id, tool: z.string(), input: z.record(z.string(), z.unknown()).optional() }),
+  z.object({ kind: z.literal("toolEnd"), id, failed: z.boolean(), text: z.string() }),
+  z.object({ kind: z.literal("usage"), usage: z.object({
+    input_tokens: z.number(), output_tokens: z.number(), cache_read_input_tokens: z.number().optional(), cache_creation_input_tokens: z.number().optional(),
+  }) }),
+  z.object({ kind: z.literal("failure"), about: z.object({
+    error: z.string().nullish(), error_details: z.string().nullish(), last_assistant_message: z.string().nullish(),
+  }) }),
+  z.object({ kind: z.literal("helper"), id, about: z.string() }),
+  z.object({ kind: z.literal("helperEnd"), id, reason: z.string() }),
+  z.object({ kind: z.literal("ask"), file: z.string() }),
+  z.object({ kind: z.literal("end"), reason: z.string() }),
+  z.object({ kind: z.literal("idle") }),
+]);
+
+export type SessionMessage = z.infer<typeof event>;
 
 /** A permission prompt of Claude Code, as its PermissionRequest hook receives it. */
-export type Ask = { tool_name: string; tool_input: Record<string, unknown> };
+export type Ask = { tool_name: string; tool_input: Record<string, unknown>; tool_use_id?: string };
 
 /** What bb says to it. */
 export type SessionOrder =
   | { kind: "say"; id: string; text: string; wait: boolean; model?: string; effort?: string }
+  | { kind: "sync"; file: string }
   | { kind: "stop" }
   | { kind: "stopHelper"; id: string; about: string };
 
@@ -92,19 +100,32 @@ function installPlugin(dataDir: string): string {
 
 const quoted = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
 
+class TrustError extends Error {}
+
 /** Claude Code says to run `claude`, but that would trust the folder on the default subscription and not on this one. */
-function explained(error: string, cwd: string, env: NodeJS.ProcessEnv): string {
-  if (!/not trusted/i.test(error)) return error;
-  const profile = env.CLAUDE_CONFIG_DIR ? `CLAUDE_CONFIG_DIR=${quoted(env.CLAUDE_CONFIG_DIR)} ` : "";
-  return `Claude Code does not trust this folder on the thread's subscription yet. Run this in a terminal, accept the trust prompt, quit and send the message again:\ncd ${quoted(cwd)} && ${profile}claude`;
+function explained(error: string, cwd: string, env: NodeJS.ProcessEnv): Error {
+  if (!/not trusted/i.test(error)) return new Error(error);
+  const profile = quoted(env.CLAUDE_CONFIG_DIR ?? "");
+  return new TrustError(`Claude Code does not trust this folder on the thread's subscription yet. Run this in a terminal, accept the trust prompt, quit and send the message again:\ncd ${quoted(cwd)} && CLAUDE_CONFIG_DIR=${profile} claude`);
 }
 
 const run = (program: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) =>
   new Promise<string>((resolve, reject) =>
     execFile(program, args, { cwd, env, timeout: START_MS }, (error, stdout, stderr) =>
-      error ? reject(new Error(explained((stderr || stdout || error.message).trim(), cwd, env))) : resolve(stdout)));
+      error ? reject(explained((stderr || stdout || error.message).trim(), cwd, env)) : resolve(stdout)));
 
-const parse = (text: string): SessionMessage[] => text.split("\n").slice(0, -1).map((line) => JSON.parse(line));
+function parse(line: string, folder: string): SessionMessage {
+  try {
+    const message = JSON.parse(line);
+    if (message.kind === "failure" && typeof message.file === "string") {
+      message.about = JSON.parse(readFileSync(path.join(folder, path.basename(message.file)), "utf8"));
+    }
+    return event.parse(message);
+  } catch {
+    // A torn line must not hide a later event or prevent the next resume.
+    return { kind: "damaged" };
+  }
+}
 
 function alive(pid: number | undefined): boolean {
   if (pid === undefined) return false;
@@ -134,6 +155,15 @@ export async function openSession(
   resume: string | undefined,
   events: { onMessage(message: SessionMessage): void; onExit(): void },
 ): Promise<LiveSession> {
+  const access = (id: string) => path.join(place.dataDir, "access", id);
+  if (resume !== undefined) {
+    if (!/^[0-9a-f]{8}[0-9a-f-]*$/.test(resume)) throw new Error("Invalid Claude Code session id");
+    if (existsSync(access(resume))) {
+      if (readFileSync(access(resume), "utf8") !== accessOf(place)) throw new Error(ACCESS_CHANGED);
+    } else if (!place.full || place.forbidden?.length) {
+      throw new Error("The original access of this thread is unknown. Start a new thread to use these restrictions.");
+    }
+  }
   const plugin = installPlugin(place.dataDir);
   const env = { ...cliEnv(place.envVars) };
   for (const name of INHERITED) delete env[name];
@@ -142,14 +172,28 @@ export async function openSession(
   const threads = path.join(place.dataDir, "threads");
   mkdirSync(threads, { recursive: true, mode: 0o700 });
   const at = (id: string, name: string) => path.join(threads, id, name);
-  const heard = (id: string) => (existsSync(at(id, "out")) ? parse(readFileSync(at(id, "out"), "utf8")) : []);
-  const readyOf = (id: string) => heard(id).flatMap((message) => (message.kind === "ready" ? [message] : [])).at(-1);
+  function readyOf(id: string, reportDamage = false) {
+    if (!existsSync(at(id, "out"))) return;
+    const lines = readFileSync(at(id, "out"), "utf8").split("\n");
+    let damaged = Boolean(lines.pop());
+    let ready: Extract<SessionMessage, { kind: "ready" }> | undefined;
+    for (const line of lines) {
+      if (!reportDamage && !line.includes('"ready"')) continue;
+      const message = parse(line, at(id, ""));
+      if (message.kind === "ready") ready = message;
+      if (message.kind === "damaged") damaged = true;
+    }
+    if (reportDamage && damaged) events.onMessage({ kind: "damaged" });
+    return ready;
+  }
   const pidOf = (id: string) => readyOf(id)?.pid;
 
   if (resume !== undefined) {
-    await end(resume);
+    await end(resume, true);
     if (existsSync(at(resume, ""))) for (const name of readdirSync(at(resume, ""))) rmSync(at(resume, name), { force: true });
   }
+  const before = new Set(readdirSync(threads));
+  let launchError: Error | undefined;
   const said = await claude(
     ...(resume === undefined
       ? [
@@ -160,46 +204,101 @@ export async function openSession(
         ...(place.instructions ? ["--append-system-prompt", place.instructions] : []),
       ]
       : ["--bg", "--resume", resume]),
-  );
+  ).catch((error: Error) => {
+    if (error instanceof TrustError) throw error;
+    launchError = error;
+    return error.message;
+  });
   const short = /backgrounded\W+([0-9a-f]{8})\b/.exec(said)?.[1];
-  if (short === undefined) throw new Error(`Claude Code did not say which session it started: ${said.trim()}`);
-  if (resume !== undefined && !resume.startsWith(short)) {
-    await claude("stop", short).catch(() => {});
-    throw new Error("Claude Code opened a copy instead of the thread's session");
+  let owned = launchError ? undefined : short;
+  try {
+    if (short === undefined || launchError) {
+      // Only a new plugin connection named by this launch can corroborate an unfamiliar banner.
+      const [candidate, other] = said.match(/\b[0-9a-f]{8}\b/g) ?? [];
+      if (candidate && !other && readdirSync(threads).some(name =>
+        name.startsWith(candidate) && (!before.has(name) || name === resume) && pidOf(name) !== undefined)) owned = candidate;
+      if (launchError) throw launchError;
+      throw new Error(`Claude Code did not say which session it started: ${said.trim()}`);
+    }
+    if (resume !== undefined && !resume.startsWith(short)) {
+      throw new Error("Claude Code opened a copy instead of the thread's session");
+    }
+    let id: string | undefined;
+    const connected = await until(() => {
+      id = readdirSync(threads).find(name => name.startsWith(short) && (resume ? name === resume : !before.has(name)));
+      return id !== undefined && pidOf(id) !== undefined;
+    }, START_MS);
+    if (!connected) {
+      const version = await claude("--version").catch(() => "of an unknown version");
+      throw new Error(`Claude Code ${version.trim()} started, but its session did not connect to bb`);
+    }
+    if (resume === undefined) {
+      mkdirSync(path.dirname(access(id!)), { recursive: true, mode: 0o700 });
+      writeFileSync(access(id!), accessOf(place), { flag: "wx", mode: 0o600 });
+    }
+    return attach(id!);
+  } catch (error) {
+    const stopped = owned && await claude("stop", owned).then(() => true, () => false);
+    if (!stopped) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`${reason} A Claude Code session may still be running. Check Claude Code's background sessions in this profile.`);
+    }
+    throw error;
   }
-  let id: string | undefined;
-  const connected = await until(() => {
-    id = readdirSync(threads).find((name) => name.startsWith(short));
-    return id !== undefined && pidOf(id) !== undefined;
-  }, START_MS);
-  if (!connected) {
-    await claude("stop", short).catch(() => {});
-    const version = await claude("--version").catch(() => "of an unknown version");
-    throw new Error(`Claude Code ${version.trim()} started, but its session did not connect to bb`);
-  }
-  return attach(id!);
 
-  async function end(id: string): Promise<void> {
+  async function end(id: string, resuming = false): Promise<void> {
     // Also when the process is dead: Claude Code restarts a session that was not stopped, and `--resume` then makes a copy.
     await claude("stop", id.slice(0, 8)).catch(() => {});
-    if (!(await until(() => !isClaude(pidOf(id)), 10_000))) throw new Error("The earlier Claude Code session does not stop");
+    const pid = readyOf(id, resuming)?.pid;
+    if (!(await until(() => !isClaude(pid), 10_000))) throw new Error("The earlier Claude Code session does not stop");
   }
 
   function attach(id: string): LiveSession {
-    const pid = pidOf(id)!;
-    const out = openSync(at(id, "out"), "r");
-    const decoder = new StringDecoder("utf8");
-    let offset = 0;
-    let rest = "";
-    const read = () => {
-      const size = fstatSync(out).size;
-      if (size > offset) {
+    const { pid, version } = readyOf(id)!;
+    const pending = new Set<number>();
+    let orders = 0;
+    function receive(message: SessionMessage) {
+      if (message.kind === "ready") {
+        for (const line of pending) {
+          if (line <= (message.through ?? 0)) receive({ kind: "uncertain", line });
+        }
+      }
+      if (message.kind === "taken" || message.kind === "refused" || message.kind === "uncertain") {
+        if (!pending.delete(message.line)) return;
+      }
+      events.onMessage(message);
+    }
+
+    // Only the module writes to out. Shell hooks append short file names to their own stream.
+    function stream(fd: number) {
+      const decoder = new StringDecoder("utf8");
+      let offset = 0;
+      let rest = "";
+      return () => {
+        const size = fstatSync(fd).size;
+        if (size <= offset) return false;
         const bytes = Buffer.alloc(size - offset);
-        offset += readSync(out, bytes, 0, bytes.length, offset);
-        const lines = (rest + decoder.write(bytes)).split("\n");
+        const count = readSync(fd, bytes, 0, bytes.length, offset);
+        offset += count;
+        const lines = (rest + decoder.write(bytes.subarray(0, count))).split("\n");
         rest = lines.pop()!;
-        for (const line of lines) events.onMessage(JSON.parse(line));
-      } else if (!alive(pid)) {
+        for (const line of lines) receive(parse(line, at(id, "")));
+        return true;
+      };
+    }
+    const out = openSync(at(id, "out"), "r");
+    let hooks: number;
+    try {
+      hooks = openSync(at(id, "hooks"), "a+", 0o600);
+    } catch (error) {
+      closeSync(out);
+      throw error;
+    }
+    const readOut = stream(out);
+    const readHooks = stream(hooks);
+    const read = () => {
+      const heard = readOut();
+      if (!readHooks() && !heard && !alive(pid)) {
         // Claude Code would restart the session and go on with the turn while bb shows it as ended.
         leave();
         events.onExit();
@@ -212,6 +311,7 @@ export async function openSession(
       attached = false;
       clearInterval(timer);
       closeSync(out);
+      closeSync(hooks);
     };
     const leave = () => {
       detach();
@@ -223,8 +323,12 @@ export async function openSession(
     };
     return {
       id,
-      version: readyOf(id)!.version,
-      tell: (order) => appendFileSync(at(id, "in"), `${JSON.stringify(order)}\n`),
+      version,
+      tell: (order) => {
+        appendFileSync(at(id, "in"), `${JSON.stringify(order)}\n`);
+        orders++;
+        if (order.kind === "say") pending.add(orders);
+      },
       asked: (file) => JSON.parse(readFileSync(at(id, path.basename(file)), "utf8")),
       answer: (file, decision) => {
         const answer = at(id, `${path.basename(file)}.answer`);
