@@ -22,6 +22,21 @@ describe("after bb was closed", () => {
   });
 });
 
+it("an archived thread leaves no process and goes on after it is unarchived", async () => {
+  world = await liveWorld((request) => ({ text: [request.text.includes("remember") ? "I will" : "Blue"] }));
+  const thread = await world.start();
+  await world.say(thread, "remember blue");
+  await world.boundary();
+  const [pid] = await world.pid();
+  await world.request("thread/archive", { threadId: "one", providerThreadId: thread });
+  expect(() => process.kill(pid!, 0)).toThrow("ESRCH");
+  await world.request("thread/unarchive", { threadId: "one", providerThreadId: thread });
+  expect(await world.resume(thread)).toBe(thread);
+  await world.say(thread, "which colour?");
+  await world.boundary(2);
+  expect(sentences(world.api.requests.at(-1)!)).toMatch(/remember blue.*I will.*which colour/);
+});
+
 it("after bb was killed at a permission prompt, the thread goes on and the command did not run", async () => {
   world = await liveWorld((request): Reply =>
     request.text.includes("make it") && request.results.length === 0

@@ -22,7 +22,7 @@ export function registerLiveClaude(bb: BbPluginApi): void {
       supportsNativeUserQuestion: true,
       fork: "none",
       supportsManualCompaction: false,
-      supportsThreadArchive: false,
+      supportsThreadArchive: true,
       supportsThreadRename: false,
       permissionModes: ["accept-edits", "full"],
       reasoningLevels: EFFORTS.map(({ id }) => id),
