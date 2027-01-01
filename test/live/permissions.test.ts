@@ -42,6 +42,19 @@ describe("a command that needs permission", () => {
     expect(world.text()).toEqual(["Done"]);
   });
 
+  it("is asked about under its own id, also when Claude's answer goes on after the call", async () => {
+    world = await liveWorld((request): Reply =>
+      request.results.length === 0
+        ? { tool: "Bash", input: { command, description: "Make" }, hold: new Promise((resolve) => setTimeout(resolve, 4_000)) }
+        : { text: ["Done"] });
+    await world.say(await world.start(), "make it");
+    const { id, params } = await world.prompt();
+    expect(params.payload.subject.itemId).toMatch(/^toolu_/);
+    world.send({ id, result: { decision: "allow_once" } });
+    await world.boundary();
+    expect(world.kinds("item.open").filter(({ item }) => item.type === "command")).toHaveLength(1);
+  });
+
   it("does not run after a no, and Claude goes on", async () => {
     world = await wantsCommand();
     await world.say(await world.start(), "make it");

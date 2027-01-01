@@ -10,6 +10,10 @@ let waiting = 0;
 let stopNext = false;
 /** What the person changed in bb since the session was started. */
 let changed: { model?: string; effort?: string } = {};
+/** Helpers the person stopped in bb, until Claude Code reports their end. */
+const stopped = new Set<string>();
+/** What Claude has to know of them and should not be woken for, by the helper's id. */
+const notes = new Map<string, string>();
 
 async function tell($: any, message: object) {
   await $.process.send({ token: out, text: `${JSON.stringify(message)}\n` });
@@ -17,10 +21,10 @@ async function tell($: any, message: object) {
 
 /**
  * The engine does not let a plugin pass on the input of a call that is not allowed yet.
- * Then only its id goes out, and bb gets the input with the permission prompt.
+ * Then bb has only the id, which went out as the call began, and gets the input with the permission prompt.
  */
 async function tellCall($: any, { id, tool, json }: { id: string; tool: string; json: string }) {
-  await tell($, { kind: "tool", id, tool, input: JSON.parse(json || "{}") }).catch(() => tell($, { kind: "tool", id, tool }));
+  await tell($, { kind: "tool", id, tool, input: JSON.parse(json || "{}") }).catch(() => {});
 }
 
 async function connect($: any) {
@@ -54,12 +58,29 @@ async function obey($: any, order: any) {
   if (order.kind === "say") {
     changed = { ...(order.model && { model: order.model }), ...(order.effort && { effort: order.effort }) };
     waiting++;
+    // The hooks of this module do not see its own prompt, so the notes go into the text. A command takes none.
+    let text = order.text;
+    if (!text.startsWith("/")) {
+      for (const note of notes.values()) text += `\n\n(${note})`;
+      notes.clear();
+    }
     try {
       // `wait: false` lets the message into the running turn, after the command under way.
-      await $.prompt.submit({ text: order.text, asUser: true, wait: order.wait });
+      await $.prompt.submit({ text, asUser: true, wait: order.wait });
       await tell($, { kind: "taken", id: order.id });
     } finally {
       waiting--;
+    }
+  }
+  // Claude Code's own tool for it, so the helper ends as if Claude had stopped it.
+  if (order.kind === "stopHelper") {
+    stopped.add(order.id);
+    notes.set(order.id, `The user stopped the helper "${order.about}". Do not start it or its work again unless they ask.`);
+    const answer = await $.agent.call({ tool: "TaskStop", input: { task_id: order.id } });
+    if (answer.deny !== undefined || answer.isError) {
+      // It had ended by itself.
+      stopped.delete(order.id);
+      notes.delete(order.id);
     }
   }
   if (order.kind === "stop") {
@@ -75,8 +96,25 @@ export const register: Register = (on) => {
     return started;
   });
 
+  // Claude Code would say that Claude stopped the helper and start a turn for it, which can start the helper again.
+  on("prompt.submit", async ($, e, next) => {
+    const id = e.text.includes("<status>killed</status>") ? [...stopped].find((id) => e.text.includes(`<task-id>${id}</task-id>`)) : undefined;
+    if (id !== undefined) {
+      stopped.delete(id);
+      const note = notes.get(id);
+      if (running === undefined || note === undefined) return { drop: "The user stopped this helper" };
+      notes.delete(id);
+      return next({ ...e, context: [...(e.context ?? []), note] });
+    }
+    return next(e);
+  });
+
   on("turn.start", async ($, e, next) => {
-    if (e.agentId !== undefined) return next(e);
+    if (e.agentId !== undefined) {
+      const helper = (await $.agent.list()).find(({ id }: { id: string }) => id === e.agentId);
+      await tell($, { kind: "helper", id: e.agentId, about: helper?.description ?? "" });
+      return next(e);
+    }
     running = e.turnId;
     await tell($, { kind: "turn" });
     const started = await next(e);
@@ -104,7 +142,11 @@ export const register: Register = (on) => {
           call = undefined;
         }
         if (part.kind === "text") await tell($, { kind: "text", item: `${e.turnId}:${e.index}:${part.index}`, text: part.text });
-        else if (part.kind === "tool") call = { id: part.id, tool: part.name, json: "" };
+        else if (part.kind === "tool") {
+          call = { id: part.id, tool: part.name, json: "" };
+          // Before the call can run or ask, so that bb knows which call a permission prompt is about.
+          await tell($, { kind: "tool", id: part.id, tool: part.name });
+        }
         else if (part.kind === "input" && call !== undefined) call.json += part.json;
       }
       yield part;
@@ -125,7 +167,7 @@ export const register: Register = (on) => {
     if (e.agentId === undefined) {
       running = undefined;
       await tell($, { kind: "end", reason: e.reason, text: e.answer ?? "" });
-    }
+    } else await tell($, { kind: "helperEnd", id: e.agentId, reason: e.reason });
     return completed;
   });
 };

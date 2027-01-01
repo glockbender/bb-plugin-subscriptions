@@ -54,3 +54,16 @@ export function shown(id: string, tool: string, input: Record<string, unknown>, 
       return { item: { type: "tool", tool, args: input }, presentation: toolCall(tool) };
   }
 }
+
+/** A helper in bb's list of background tasks, where the person can stop it. */
+export function helper(id: string, about: string, taskStatus: "running" | "completed" | "failed" | "stopped") {
+  const status = ({ running: "pending", stopped: "interrupted", completed: "completed", failed: "failed" } as const)[taskStatus];
+  return {
+    item: {
+      type: "backgroundTask", familyId: id, taskType: "local_agent", description: about || "Subagent", status, taskStatus, skipTranscript: false,
+      ...(taskStatus === "running" ? { stoppable: true as const } : {}),
+    } satisfies DeltaItemShape,
+    presentation: withTitle({ label: { pending: "Running background agent", completed: "Background agent finished" }, icon: { glyph: "UserRound" } }, title(about || "Subagent")),
+    status,
+  };
+}
