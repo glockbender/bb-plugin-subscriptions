@@ -40,6 +40,7 @@ describe("a command that needs permission", () => {
     await world.boundary();
     expect(made()).toBe(true);
     expect(world.text()).toEqual(["Done"]);
+    expect(world.kinds("item.open").filter(({ item }) => item.type === "command")).toHaveLength(1);
   });
 
   it("is asked about under its own id, also when Claude's answer goes on after the call", async () => {
