@@ -40,6 +40,27 @@ describe("stopping", () => {
     expect(world.text()).toEqual(["It ended"]);
   });
 
+  it("leaves a helper working, and Claude picks up its result", async () => {
+    const rest = door();
+    world = await liveWorld((request): Reply => {
+      if (sentences(request).includes("task-notification")) return { text: ["It ended"] };
+      if (request.text.includes("HELP ME")) return waiting("touch ended; echo finished");
+      if (request.results.length === 0) return { tool: "Agent", input: { description: "Help", prompt: "HELP ME", subagent_type: "general-purpose" } };
+      return request.results.some(({ content }) => JSON.stringify(content).includes("launched")) ? { text: ["Meanwhile", "."], hold: rest.passed } : { text: ["Helped"] };
+    });
+    const thread = await world.start();
+    await world.say(thread, "delegate it");
+    await started(world);
+    await until("the answer", () => world.text()[0]);
+    await world.stop(thread);
+    rest.open();
+    expect(world.kinds("turn.boundary")).toMatchObject([{ status: "interrupted" }]);
+    go(world);
+    expect(await world.boundary(2)).toMatchObject({ status: "completed" });
+    expect(existsSync(world.at("work/ended"))).toBe(true);
+    expect(world.text().at(-1)).toBe("It ended");
+  });
+
   it("says nothing of an interruption when nothing works", async () => {
     world = await liveWorld(() => ({ text: ["Hello"] }));
     const thread = await world.start();

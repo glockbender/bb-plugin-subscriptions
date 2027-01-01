@@ -251,6 +251,32 @@ describe("choosing", () => {
   });
 });
 
+describe("a live Claude session", () => {
+  const live = { providerId: "claude-live" };
+
+  it("starts nothing until a subscription is chosen", async () => {
+    thread("t", live);
+    expect(await dispatch("t")).toMatchObject({ action: "reject", message: /No claude subscription is chosen/ });
+    expect(await environment("t", "here", "claude-live")).toMatchObject({ CLAUDE_CONFIG_DIR: NO_SIGN_IN });
+  });
+
+  it("runs on the project's choice for Claude", async () => {
+    thread("t", live);
+    await choose("second");
+    expect(await dispatch("t")).toEqual({ action: "proceed" });
+    expect(await environment("t", "here", "claude-live")).toMatchObject({ CLAUDE_CONFIG_DIR: world.at(".claude-b"), ANTHROPIC_API_KEY: "" });
+  });
+
+  it("stays on its subscription", async () => {
+    thread("t", live);
+    await choose("second");
+    await environment("t", "here", "claude-live");
+    expect(await rpc<State>("state", { threadId: "t", projectId: "p", ...live, details: true })).toMatchObject({ locked: true, movable: false });
+    await expect(choose("first", "t", "claude-live")).rejects.toThrow("Start a new thread");
+    await expect(rpc("move", { threadId: "t", name: "first" })).rejects.toThrow("cannot move");
+  });
+});
+
 describe("things that happen at the same time", () => {
   /** Stops the next check in the middle, where it waits for bb. */
   function pauseCheck() {

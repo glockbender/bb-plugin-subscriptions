@@ -8,6 +8,8 @@ let out: any;
 let running: string | undefined;
 let waiting = 0;
 let stopNext = false;
+/** What the person changed in bb since the session was started. */
+let changed: { model?: string; effort?: string } = {};
 
 async function tell($: any, message: object) {
   await $.process.send({ token: out, text: `${JSON.stringify(message)}\n` });
@@ -50,6 +52,7 @@ async function listen($: any, file: string, from: number) {
 
 async function obey($: any, order: any) {
   if (order.kind === "say") {
+    changed = { ...(order.model && { model: order.model }), ...(order.effort && { effort: order.effort }) };
     waiting++;
     try {
       // `wait: false` lets the message into the running turn, after the command under way.
@@ -85,12 +88,13 @@ export const register: Register = (on) => {
   });
 
   on("turn.step", async function* ($, e, next) {
-    const answer = next(e);
+    const answer = next(e.agentId === undefined ? ({ ...e, ...changed } as typeof e) : e);
     let call: { id: string; tool: string; json: string } | undefined;
     for (;;) {
       const piece = await answer.next();
       if (piece.done) {
         if (call !== undefined) await tellCall($, call);
+        if (e.agentId === undefined && piece.value.usage) await tell($, { kind: "usage", usage: piece.value.usage });
         return piece.value;
       }
       const part = piece.value;

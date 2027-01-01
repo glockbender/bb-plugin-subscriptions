@@ -17,6 +17,10 @@ export type SessionMessage =
   /** Without `input` when the call is not allowed yet: an `ask` or a refusal follows. */
   | { kind: "tool"; id: string; tool: string; input?: Record<string, unknown> }
   | { kind: "toolEnd"; id: string; failed: boolean; text: string }
+  /** What one request cost, as the API counts it. */
+  | { kind: "usage"; usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } }
+  /** Comes from Claude Code's StopFailure hook, before or after the `end` it explains. */
+  | { kind: "failure"; about: { error?: string; error_details?: string; last_assistant_message?: string } }
   | { kind: "ask"; file: string }
   | { kind: "end"; reason: "answer" | "aborted" | "refusal" | "error"; text?: string };
 
@@ -25,11 +29,11 @@ export type Ask = { tool_name: string; tool_input: Record<string, unknown> };
 
 /** What bb says to it. */
 export type SessionOrder =
-  | { kind: "say"; id: string; text: string; wait: boolean }
+  | { kind: "say"; id: string; text: string; wait: boolean; model?: string; effort?: string }
   | { kind: "stop" }
   | { kind: "ping" };
 
-export type SessionPlace = { dataDir: string; cwd: string; full: boolean; model?: string; envVars?: Record<string, string> };
+export type SessionPlace = { dataDir: string; cwd: string; full: boolean; model?: string; effort?: string; instructions?: string; envVars?: Record<string, string> };
 
 export type LiveSession = {
   id: string;
@@ -117,7 +121,8 @@ export async function openSession(
     }
     const said = await claude(
       id === undefined
-        ? ["--bg", "--plugin-dir", plugin, ...(place.model ? ["--model", place.model] : []), "--permission-mode", place.full ? "bypassPermissions" : "acceptEdits"]
+        ? ["--bg", "--plugin-dir", plugin, ...(place.model ? ["--model", place.model] : []),
+          ...(place.effort ? ["--effort", place.effort] : []), ...(place.instructions ? ["--append-system-prompt", place.instructions] : []), "--permission-mode", place.full ? "bypassPermissions" : "acceptEdits"]
         : ["--bg", "--resume", id],
       place.cwd,
       env,

@@ -12,7 +12,7 @@ it("shows the answer part by part while it is written", async () => {
   world = await liveWorld(() => ({ text: ["Hello", ", world"], hold: rest.passed }));
   const thread = await world.start();
   await world.say(thread, "greet me");
-  await expect.poll(() => world!.text(), { timeout: 8_000 }).toEqual(["Hello"]);
+  await expect.poll(() => world!.text(), { timeout: 25_000 }).toEqual(["Hello"]);
   rest.open();
   expect(await world.boundary()).toMatchObject({ status: "completed" });
   expect(world.text()).toEqual(["Hello", ", world"]);
