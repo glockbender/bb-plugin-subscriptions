@@ -120,7 +120,7 @@ export const register: Register = (on) => {
     const completed = await next(e);
     if (e.agentId === undefined) {
       running = undefined;
-      await tell($, { kind: "end", reason: e.reason });
+      await tell($, { kind: "end", reason: e.reason, text: e.answer ?? "" });
     }
     return completed;
   });

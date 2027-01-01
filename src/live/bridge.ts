@@ -23,7 +23,9 @@ import { openSession, type LiveSession, type SessionMessage, type SessionPlace }
 
 type Thread = {
   place: SessionPlace;
+  /** Absent after the session's process died. */
   session?: LiveSession;
+  providerThreadId: string;
   /** Messages that were sent and have not reached Claude yet. */
   sent: number;
   working: boolean;
@@ -120,7 +122,11 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       case "ask":
         return void ask(threadId, thread, message.file);
       case "end":
-        return endTurn(threadId, thread, message.reason === "aborted" ? "interrupted" : "completed");
+        return message.reason === "aborted"
+          ? endTurn(threadId, thread, "interrupted")
+          : message.reason === "answer"
+            ? endTurn(threadId, thread, "completed")
+            : endTurn(threadId, thread, "failed", message.text || "Claude could not answer");
     }
   }
 
@@ -132,6 +138,7 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     // The prompt and the call come from two processes, in either order.
     for (const end = Date.now() + 1_000; undecided() === undefined && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
     const itemId = undecided() ?? file;
+    if (tool === "AskUserQuestion") return session.answer(file, await answerTo(threadId, session, itemId, tool, input));
     const { item, presentation } = openTool(threadId, thread, itemId, tool, input);
     const subject =
       item.type === "command" ? { kind: "command", itemId, command: item.command, cwd: item.cwd, actions: [{ type: "unknown", command: item.command }], sessionGrant: null }
@@ -150,6 +157,29 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     session.answer(file, allowed ? { behavior: "allow" } : { behavior: "deny", message: "The user did not allow this call" });
   }
 
+  async function answerTo(threadId: string, session: LiveSession, itemId: string, tool: string, input: Record<string, unknown>) {
+    openTool(threadId, threads.get(threadId)!, itemId, tool, input);
+    const questions = input.questions as { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string }[] }[];
+    const answer = (await request(BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest, {
+      threadId, providerThreadId: session.id, turnId: null,
+      payload: {
+        kind: "user_question",
+        questions: questions.map(({ question, header, multiSelect, options }, index) => ({
+          id: `q${index}`, prompt: question, ...(header ? { shortLabel: header } : {}), multiSelect: multiSelect === true,
+          options: options.map(({ label, description }, option) => ({ value: `o${option}`, label, ...(description ? { description } : {}) })),
+          allowFreeText: true, required: true,
+        })),
+      },
+    }).catch(() => undefined)) as { answers?: Record<string, { selected?: string[]; freeText?: string }> } | undefined;
+    if (answer?.answers === undefined) return { behavior: "deny" as const, message: "The user did not answer" };
+    const answers = Object.fromEntries(questions.map(({ question, options }, index) => {
+      const { selected = [], freeText } = answer.answers![`q${index}`] ?? {};
+      const labels = options.filter((_, option) => selected.includes(`o${option}`)).map(({ label }) => label);
+      return [question, [...labels, ...(freeText ? [freeText] : [])].join(", ")];
+    }));
+    return { behavior: "allow" as const, updatedInput: { ...input, answers } };
+  }
+
   function request(method: string, params: object): Promise<unknown> {
     const id = `live-${++requests}`;
     return new Promise((resolve, reject) => {
@@ -159,13 +189,19 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
   }
 
   async function open(threadId: string, place: SessionPlace, resume?: string) {
-    const thread: Thread = { place, sent: 0, working: false, text: null, tools: new Map(), undecided: new Map(), mayAsk: false, ended: [] };
+    const old = threads.get(threadId);
+    const thread: Thread = old ?? { place, providerThreadId: resume ?? "", sent: 0, working: false, text: null, tools: new Map(), undecided: new Map(), mayAsk: false, ended: [] };
     thread.session = await openSession(place, resume, {
       onMessage: (message) => hear(threadId, thread, message),
-      onExit: () => {},
+      onExit: () => {
+        thread.session = undefined;
+        if (!thread.working && thread.sent === 0) return;
+        thread.sent = 0;
+        endTurn(threadId, thread, "failed", "The Claude Code session stopped. The next message starts it again.");
+      },
     });
     threads.set(threadId, thread);
-    const providerThreadId = thread.session.id;
+    const providerThreadId = (thread.providerThreadId = thread.session.id);
     notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, { threadId, providerThreadId });
     if (thread.session.working) hear(threadId, thread, { kind: "turn" });
     return { providerThreadId };
@@ -177,10 +213,12 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     return thread as Thread & { session: LiveSession };
   }
 
-  function say(
+  async function say(
     { threadId, input, clientRequestId, options }: ReturnType<typeof turnStartParamsSchema.parse>,
     wait: boolean,
   ) {
+    const died = threads.get(threadId);
+    if (died !== undefined && died.session === undefined) await open(threadId, died.place, died.providerThreadId);
     const thread = threadOf(threadId);
     const text = input.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
     // The mode belongs to the running process, and going on in a wider one than bb shows would be wrong.
