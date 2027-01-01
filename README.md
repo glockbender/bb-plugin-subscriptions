@@ -85,7 +85,8 @@ small model for a label of each background session, so there are a few short req
 beside the conversation. Whether such a session uses up the limit more slowly than the
 Agent SDK has not been measured.
 
-The folder has to be trusted in Claude Code: run `claude` there once.
+The folder has to be trusted in Claude Code on the subscription of the thread. Otherwise the thread does not start, and
+its error names the command to run once: `cd <folder> && CLAUDE_CONFIG_DIR=<profile> claude`.
 
 ## Which Claude Code and Codex run
 

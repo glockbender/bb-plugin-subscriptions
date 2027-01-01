@@ -57,3 +57,9 @@ it("a permission prompt that cannot be passed on is refused at once", () => {
   });
   expect(JSON.parse(said).hookSpecificOutput).toMatchObject({ hookEventName: "PermissionRequest", decision: { behavior: "deny" } });
 });
+
+it("a folder that is not trusted names the command for the thread's own subscription", async () => {
+  world = await liveWorld(() => ({ text: ["Hello"] }), { trusted: false });
+  await expect(world.start()).rejects.toThrow(`cd '${world.at("work")}' && CLAUDE_CONFIG_DIR='${world.at("config")}' claude`);
+  expect(world.api.requests).toEqual([]);
+});
