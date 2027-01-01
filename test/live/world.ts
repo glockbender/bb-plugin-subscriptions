@@ -13,7 +13,7 @@ export const FULL = { permissionMode: "full", permissionScope: "full", approvalR
 export const ASK = { permissionMode: "accept-edits", permissionScope: "workspace", approvalReviewer: "user", permissionEscalation: "ask" };
 export const DENY = { ...ASK, permissionEscalation: "deny" };
 
-export async function until<T>(what: string, find: () => T | undefined | false | null, ms = 8_000): Promise<T> {
+export async function until<T>(what: string, find: () => T | undefined | false | null, ms = process.env.CI ? 25_000 : 8_000): Promise<T> {
   const end = Date.now() + ms;
   for (;;) {
     const found = find();

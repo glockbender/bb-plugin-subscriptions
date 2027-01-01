@@ -19,7 +19,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,3 +32,8 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      # The live tests drive the real Claude Code against a stand-in for Anthropic; no account is used.
+      # Its plugin interface changes between versions, so this is the one they were last checked with.
+      - run: npm install -g @anthropic-ai/claude-code@2.1.354
+      - run: claude plugin validate claude-plugin
+      - run: npm run test:live

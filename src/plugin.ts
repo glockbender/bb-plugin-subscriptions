@@ -2,7 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   BookError, folderOf, loadBook, settingsFile, type Client, type Subscription,
 } from "./book.js";
-import { CHANGED, clientOf, rpcContract, type State } from "./contract.js";
+import { CHANGED, clientOf, LIVE_CLAUDE, rpcContract, type State } from "./contract.js";
 import { folderRefusal, hasFolderRules } from "./folders.js";
 import { copyHistory, HistoryError } from "./history.js";
 import { absence, sameFolder } from "./paths.js";
@@ -529,6 +529,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
 
   for (const [providerId, client] of [
     ["claude-code", "claude"],
+    [LIVE_CLAUDE, "claude"],
     ["codex", "codex"],
   ] as const) {
     bb.providers.experimental_contributeEnv(providerId, (ctx) => environmentFor(client, ctx));
@@ -570,6 +571,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     if (!("providerId" in thread) || clientOf(thread.providerId) !== "claude") {
       throw new Refusal("Only a Claude thread can move to another subscription.");
     }
+    if (thread.providerId === LIVE_CLAUDE) throw new Refusal("A live session cannot move to another subscription yet.");
     const all = await book("claude");
     const record = await recordFor(thread, "claude", all);
     const source = await subscriptionOf(record, "claude", all);
@@ -655,7 +657,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         chosen: record?.subscription ?? null,
         locked: record?.locked ?? false,
         // A fork that has not run has no history of its own yet, only its source's.
-        movable: client === "claude" && record?.locked === true && (await hasRun(thread.id)),
+        movable: providerId === "claude-code" && record?.locked === true && (await hasRun(thread.id)),
         warning: record?.warning.map(({ text }) => text) ?? [],
         refused: record?.refused ?? false,
         refusal: threadId === null ? null : ((await kv.get<string>(refusalKey(threadId))) ?? null),
@@ -678,7 +680,7 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
         if ((await recordFor(thread, client, all))?.locked) {
           throw new Error(
             "This thread already has history on its subscription. " +
-              (client === "claude" ? "Move it instead." : "Start a new thread to use another one."),
+              (providerId === "claude-code" ? "Move it instead." : "Start a new thread to use another one."),
           );
         }
         return { next: newRecord(subscription), result: null };

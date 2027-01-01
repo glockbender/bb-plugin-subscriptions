@@ -6,12 +6,10 @@ import { liveWorld } from "./world.js";
 let world: World;
 afterEach(() => world.dispose());
 
-it.todo("the reason of an error from Anthropic is shown");
-
-it("an error from Anthropic ends the turn as failed", async () => {
+it("an error from Anthropic ends the turn as failed and says why", async () => {
   world = await liveWorld(() => ({ status: 400, message: "the plan has run out" }));
   await world.say(await world.start(), "hello");
-  expect(await world.boundary()).toMatchObject({ status: "failed", error: { message: expect.any(String) } });
+  expect(await world.boundary()).toMatchObject({ status: "failed", error: { message: expect.stringContaining("the plan has run out") } });
 });
 
 it("a session that dies ends the turn as failed, and the next message brings it back", async () => {

@@ -60,5 +60,7 @@ export const rpcContract = defineRpcContract({
 
 export const CHANGED = "changed";
 
+export const LIVE_CLAUDE = "claude-live";
+
 export const clientOf = (providerId: string): "claude" | "codex" | null =>
-  providerId === "claude-code" ? "claude" : providerId === "codex" ? "codex" : null;
+  providerId === "claude-code" || providerId === LIVE_CLAUDE ? "claude" : providerId === "codex" ? "codex" : null;

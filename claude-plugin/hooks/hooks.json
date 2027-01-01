@@ -13,6 +13,16 @@
           }
         ]
       }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "i=$(cat) && printf '{\"kind\":\"failure\",\"about\":%s}\\n' \"$i\" >> \"${CLAUDE_PLUGIN_ROOT}/../threads/$CLAUDE_CODE_SESSION_ID/out\""
+          }
+        ]
+      }
     ]
   }
 }

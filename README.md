@@ -56,6 +56,32 @@ runs there, in the same thread.
 Codex threads stay where they are: whether Codex can continue a session of
 another account is not tested.
 
+## Claude in a live session
+
+The plugin adds an agent of its own, "Claude (live session)". bb's own Claude Code
+agent stays as it is and runs Claude through the Agent SDK. This one starts an
+ordinary background session, `claude --bg`, and talks to it through a small Claude
+Code plugin inside it ([claude-plugin](claude-plugin)).
+
+- The answer comes as it is written; commands are shown with their results.
+- A message sent while Claude works joins the turn after the command under way.
+- Stopping ends the turn. Commands and helpers that Claude started go on, and
+  Claude answers by itself when they end.
+- Permission prompts and questions appear in bb. With full access Claude Code runs
+  in its `bypassPermissions` mode, which you have to have accepted once in Claude
+  Code. Deny rules hold in every mode.
+- When bb quits, the session is stopped. The next message continues it with the same
+  history.
+- It uses the subscription chosen for the thread and does not start without one.
+
+Not there yet: images, moving to another subscription, changing the access of a
+thread, compaction, forks, and what a helper does while it works. Claude Code asks a
+small model for a label of each background session, so there are a few short requests
+beside the conversation. Whether such a session uses up the limit more slowly than the
+Agent SDK has not been measured.
+
+The folder has to be trusted in Claude Code: run `claude` there once.
+
 ## Subscriptions file
 
 The plugin reads `~/.config/mothership/subscriptions.ini` and never writes it. The
@@ -124,6 +150,7 @@ npx bb plugin install .
 
 ```sh
 npm test
+npm run test:live   # starts the real Claude Code against a stand-in for Anthropic
 npm run typecheck
 npm run build
 ```

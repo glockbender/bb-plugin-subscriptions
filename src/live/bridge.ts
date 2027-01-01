@@ -10,6 +10,7 @@ import {
   createBridgeIo,
   createBridgeLineHandler,
   initializeParamsSchema,
+  modelListParamsSchema,
   threadResumeParamsSchema,
   threadStartParamsSchema,
   threadStopParamsSchema,
@@ -19,6 +20,7 @@ import {
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { ZodError } from "zod";
 import { shown, type Shown } from "./items.js";
+import { MODELS } from "./models.js";
 import { openSession, type LiveSession, type SessionMessage, type SessionPlace } from "./session.js";
 
 type Thread = {
@@ -35,11 +37,36 @@ type Thread = {
   undecided: Map<string, string>;
   /** Whether bb may put a permission prompt to the person. */
   mayAsk: boolean;
+  spent: Tokens;
+  /** Ends a turn that failed, once the reason is known. */
+  fail?: (reason?: string) => void;
   /** Called at the end of the turn. */
   ended: (() => void)[];
 };
 
 const STOP_MS = 10_000;
+const REASON_MS = 2_000;
+
+type Tokens = Extract<ThreadDelta, { kind: "usage" }>["total"];
+const NOTHING: Tokens = {
+  totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheReadInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0,
+};
+
+/** bb counts what the cache gave and took as a part of the input; the API counts them apart. */
+function tokensOf(usage: Extract<SessionMessage, { kind: "usage" }>["usage"]): Tokens {
+  const read = usage.cache_read_input_tokens ?? 0;
+  const written = usage.cache_creation_input_tokens ?? 0;
+  const input = usage.input_tokens + read + written;
+  return {
+    ...NOTHING, totalTokens: input + usage.output_tokens, inputTokens: input, outputTokens: usage.output_tokens,
+    cachedInputTokens: read, cacheReadInputTokens: read, cacheWriteInputTokens: written,
+  };
+}
+
+const sum = (one: Tokens, other: Tokens) =>
+  Object.fromEntries(Object.entries(one).map(([name, count]) => [name, count + (other[name as keyof Tokens] ?? 0)])) as Tokens;
+
+const PROFILE = "CLAUDE_CONFIG_DIR";
 
 class BridgeError extends Error {
   constructor(readonly code: number, message: string) {
@@ -98,12 +125,22 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     for (const ended of thread.ended.splice(0)) ended();
   }
 
+  function failTurn(threadId: string, thread: Thread) {
+    thread.fail = (reason) => {
+      clearTimeout(timer);
+      thread.fail = undefined;
+      endTurn(threadId, thread, "failed", reason || "Claude could not answer");
+    };
+    const timer = setTimeout(thread.fail, REASON_MS);
+  }
+
   function hear(threadId: string, thread: Thread, message: SessionMessage) {
     switch (message.kind) {
       case "taken":
         thread.sent--;
         return emit(threadId, { kind: "input.accepted", clientRequestId: message.id as never });
       case "turn":
+        thread.fail?.();
         thread.working = true;
         return emit(threadId, { kind: "turn.open" });
       case "text":
@@ -126,7 +163,14 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
           ? endTurn(threadId, thread, "interrupted")
           : message.reason === "answer"
             ? endTurn(threadId, thread, "completed")
-            : endTurn(threadId, thread, "failed", message.text || "Claude could not answer");
+            : failTurn(threadId, thread);
+      case "failure":
+        return thread.fail?.(message.about.last_assistant_message ?? message.about.error_details ?? message.about.error);
+      case "usage": {
+        const last = tokensOf(message.usage);
+        thread.spent = sum(thread.spent, last);
+        return emit(threadId, { kind: "usage", total: thread.spent, last, modelContextWindow: null });
+      }
     }
   }
 
@@ -190,7 +234,7 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
 
   async function open(threadId: string, place: SessionPlace, resume?: string) {
     const old = threads.get(threadId);
-    const thread: Thread = old ?? { place, providerThreadId: resume ?? "", sent: 0, working: false, text: null, tools: new Map(), undecided: new Map(), mayAsk: false, ended: [] };
+    const thread: Thread = old ?? { place, providerThreadId: resume ?? "", sent: 0, working: false, text: null, tools: new Map(), undecided: new Map(), mayAsk: false, spent: NOTHING, ended: [] };
     thread.session = await openSession(place, resume, {
       onMessage: (message) => hear(threadId, thread, message),
       onExit: () => {
@@ -225,9 +269,15 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     if ((options.permissionMode === "full") !== thread.place.full) {
       throw new BridgeError(BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Claude keeps the access a thread was started with. Start a new thread to change it.");
     }
+    if (options.envVars !== undefined && (options.envVars[PROFILE] ?? "") !== (thread.place.envVars?.[PROFILE] ?? "")) {
+      throw new BridgeError(BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "This thread runs on another subscription than the one chosen now, so the message was not sent.");
+    }
     thread.mayAsk = options.permissionEscalation === "ask";
     thread.sent++;
-    thread.session.tell({ kind: "say", id: clientRequestId, text, wait });
+    thread.session.tell({ kind: "say", id: clientRequestId, text, wait,
+      ...(options.model !== thread.place.model ? { model: options.model } : {}),
+      ...(options.reasoningLevel !== thread.place.effort ? { effort: options.reasoningLevel } : {}),
+    });
     return {};
   }
 
@@ -241,8 +291,8 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     });
   }
 
-  const placeOf = ({ cwd, options }: { cwd: string; options: { model?: string; permissionMode: string; envVars?: Record<string, string> } }): SessionPlace =>
-    ({ dataDir, cwd, full: options.permissionMode === "full", model: options.model, envVars: options.envVars });
+  const placeOf = ({ cwd, options }: { cwd: string; options: { model?: string; reasoningLevel?: string; instructions?: string; permissionMode: string; envVars?: Record<string, string> } }): SessionPlace =>
+    ({ dataDir, cwd, full: options.permissionMode === "full", model: options.model, effort: options.reasoningLevel, instructions: options.instructions, envVars: options.envVars });
 
   const methods: Record<string, (params: unknown) => unknown> = {
     [BRIDGE_REQUEST_METHODS.initialize]: (raw) => {
@@ -257,6 +307,10 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
           fork: "none",
         },
       };
+    },
+    [BRIDGE_REQUEST_METHODS.modelList]: (raw) => {
+      modelListParamsSchema.parse(raw);
+      return { models: MODELS.map((model) => ({ ...model, model: model.id })), selectedOnlyModels: [] };
     },
     [BRIDGE_REQUEST_METHODS.threadStart]: (raw) => {
       const params = threadStartParamsSchema.parse(raw);
