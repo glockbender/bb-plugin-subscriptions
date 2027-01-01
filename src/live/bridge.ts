@@ -390,11 +390,14 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
   async function release(threadId: string) {
     const thread = threads.get(threadId);
     if (thread?.session === undefined) return;
-    threads.delete(threadId);
+    const { session } = thread;
+    thread.session = undefined;
     clearTimeout(thread.timer);
     abandonPrompts(thread);
     endHelpers(threadId, thread);
-    await thread.session.stop();
+    await session.stop();
+    // If the stop fails, bb goes on with the thread as it was, and the next message has to find it here to reopen it.
+    threads.delete(threadId);
   }
 
   function threadOf(threadId: string): Thread & { session: LiveSession } {
