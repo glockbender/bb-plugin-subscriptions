@@ -17,7 +17,9 @@ import {
   threadBackgroundTaskStopParamsSchema,
   threadResumeParamsSchema,
   threadStartParamsSchema,
+  threadArchiveParamsSchema,
   threadStopParamsSchema,
+  threadUnarchiveParamsSchema,
   turnStartParamsSchema,
   turnSteerParamsSchema,
   type ThreadDelta,
@@ -385,6 +387,16 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     }
   }
 
+  async function release(threadId: string) {
+    const thread = threads.get(threadId);
+    if (thread?.session === undefined) return;
+    threads.delete(threadId);
+    clearTimeout(thread.timer);
+    abandonPrompts(thread);
+    endHelpers(threadId, thread);
+    await thread.session.stop();
+  }
+
   function threadOf(threadId: string): Thread & { session: LiveSession } {
     const thread = threads.get(threadId);
     if (thread?.session === undefined) throw new BridgeError(BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "The thread has no open session");
@@ -448,6 +460,7 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
           grammarVersions: [THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_GRAMMAR_V3],
           approvalEnforcedBy: "provider",
           sessionRestore: true,
+          threadArchive: true,
           steerMode: "inject",
           fork: "none",
         },
@@ -485,13 +498,16 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       const thread = threads.get(threadId);
       if (thread?.session === undefined) return {};
       if (intent === "interrupt") await interrupt(threadOf(threadId));
-      else {
-        threads.delete(threadId);
-        clearTimeout(thread.timer);
-        abandonPrompts(thread);
-        endHelpers(threadId, thread);
-        await thread.session.stop();
-      }
+      else await release(threadId);
+      return {};
+    },
+    [BRIDGE_REQUEST_METHODS.threadArchive]: async (raw) => {
+      await release(threadArchiveParamsSchema.parse(raw).threadId);
+      return {};
+    },
+    // The next message resumes the session, as after any other stop.
+    [BRIDGE_REQUEST_METHODS.threadUnarchive]: (raw) => {
+      threadUnarchiveParamsSchema.parse(raw);
       return {};
     },
     [BRIDGE_REQUEST_METHODS.threadBackgroundTaskStop]: async (raw) => {

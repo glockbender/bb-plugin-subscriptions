@@ -220,10 +220,13 @@ it("stops a session if the bridge closes during its launch", async () => {
   expect(stop).toHaveBeenCalledOnce();
 });
 
-it("denies outstanding requests on release and ignores a late approval", async () => {
+it.each([
+  ["release", { method: "thread/stop", params: { intent: "release", activeTurnId: null } }],
+  ["archive", { method: "thread/archive", params: {} }],
+])("denies outstanding requests on %s and ignores a late approval", async (_, { method, params }) => {
   const { send, hear, prompts, answer } = await start({ first: { tool_name: "Bash", tool_input: {}, tool_use_id: "a" } });
   hear({ kind: "ask", file: "first" });
-  send({ id: 3, method: "thread/stop", params: { threadId: "one", providerThreadId: "session", intent: "release", activeTurnId: null } });
+  send({ id: 3, method, params: { threadId: "one", providerThreadId: "session", ...params } });
   send({ id: prompts()[0].id, result: { decision: "allow_once" } });
   await new Promise(resolve => setImmediate(resolve));
   expect(answer.mock.calls).toEqual([["first", expect.objectContaining({ behavior: "deny" })]]);
