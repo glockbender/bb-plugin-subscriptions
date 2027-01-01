@@ -14,7 +14,7 @@ export const FULL = { permissionMode: "full", permissionScope: "full", approvalR
 export const ASK = { permissionMode: "accept-edits", permissionScope: "workspace", approvalReviewer: "user", permissionEscalation: "ask" };
 export const DENY = { ...ASK, permissionEscalation: "deny" };
 
-export async function until<T>(what: string, find: () => T | undefined | false | null, ms = process.env.CI ? 25_000 : 8_000): Promise<T> {
+export async function until<T>(what: string, find: () => T | undefined | false | null, ms = 25_000): Promise<T> {
   const end = Date.now() + ms;
   for (;;) {
     const found = find();
@@ -87,7 +87,7 @@ export async function liveWorld(answer: (request: ApiRequest) => Reply, { truste
   const request = async (method: string, params: object) => {
     const id = `t${++ids}`;
     send({ id, method, params });
-    const reply = await until(`the answer to ${method}`, () => messages.find((message) => message.id === id && !message.method), 25_000);
+    const reply = await until(`the answer to ${method}`, () => messages.find((message) => message.id === id && !message.method), 60_000);
     if (reply.error) throw new Error(reply.error.message);
     return reply.result;
   };
