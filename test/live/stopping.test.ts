@@ -81,8 +81,12 @@ describe("stopping", () => {
     go(world);
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     expect(world.api.requests.length, "stopping a helper costs no request").toBe(before);
+    expect(world.kinds("turn.open"), "nor is it a turn in bb").toHaveLength(1);
+    world.restart();
+    await world.resume(thread);
     await world.say(thread, "go on");
-    await world.boundary(2);
+    await world.boundary();
+    expect(world.api.requests.length, "the helper does not come back with the session").toBe(before + 1);
     expect(sentences(world.api.requests.at(-1)!)).toContain(JSON.stringify('The user stopped the helper "Help"').slice(1, -1));
   });
 

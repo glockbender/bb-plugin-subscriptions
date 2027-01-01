@@ -10,10 +10,11 @@ let waiting = 0;
 let stopNext = false;
 /** What the person changed in bb since the session was started. */
 let changed: { model?: string; effort?: string } = {};
-/** Helpers the person stopped in bb, until Claude Code reports their end. */
-const stopped = new Set<string>();
-/** What Claude has to know of them and should not be woken for, by the helper's id. */
-const notes = new Map<string, string>();
+/** Helpers the person stopped in bb, by id, until Claude Code reports their end. */
+const stopped = new Map<string, string>();
+/** The next turn only tells Claude of such an end, and then the id of that turn. */
+let hush = false;
+let hushed: string | undefined;
 
 async function tell($: any, message: object) {
   await $.process.send({ token: out, text: `${JSON.stringify(message)}\n` });
@@ -58,15 +59,9 @@ async function obey($: any, order: any) {
   if (order.kind === "say") {
     changed = { ...(order.model && { model: order.model }), ...(order.effort && { effort: order.effort }) };
     waiting++;
-    // The hooks of this module do not see its own prompt, so the notes go into the text. A command takes none.
-    let text = order.text;
-    if (!text.startsWith("/")) {
-      for (const note of notes.values()) text += `\n\n(${note})`;
-      notes.clear();
-    }
     try {
       // `wait: false` lets the message into the running turn, after the command under way.
-      await $.prompt.submit({ text, asUser: true, wait: order.wait });
+      await $.prompt.submit({ text: order.text, asUser: true, wait: order.wait });
       await tell($, { kind: "taken", id: order.id });
     } finally {
       waiting--;
@@ -74,14 +69,10 @@ async function obey($: any, order: any) {
   }
   // Claude Code's own tool for it, so the helper ends as if Claude had stopped it.
   if (order.kind === "stopHelper") {
-    stopped.add(order.id);
-    notes.set(order.id, `The user stopped the helper "${order.about}". Do not start it or its work again unless they ask.`);
+    stopped.set(order.id, order.about);
     const answer = await $.agent.call({ tool: "TaskStop", input: { task_id: order.id } });
-    if (answer.deny !== undefined || answer.isError) {
-      // It had ended by itself.
-      stopped.delete(order.id);
-      notes.delete(order.id);
-    }
+    // Then it had ended by itself, and Claude has to hear of its result.
+    if (answer.deny !== undefined || answer.isError) stopped.delete(order.id);
   }
   if (order.kind === "stop") {
     if (running !== undefined) await $.turn.abort({ turnId: running });
@@ -96,17 +87,15 @@ export const register: Register = (on) => {
     return started;
   });
 
-  // Claude Code would say that Claude stopped the helper and start a turn for it, which can start the helper again.
+  // Claude Code says that Claude stopped the helper, and starts a turn for it, which can start the helper again.
+  // The report itself has to stay: without it a resumed session takes the helper for an interrupted one and runs it again.
   on("prompt.submit", async ($, e, next) => {
-    const id = e.text.includes("<status>killed</status>") ? [...stopped].find((id) => e.text.includes(`<task-id>${id}</task-id>`)) : undefined;
-    if (id !== undefined) {
-      stopped.delete(id);
-      const note = notes.get(id);
-      if (running === undefined || note === undefined) return { drop: "The user stopped this helper" };
-      notes.delete(id);
-      return next({ ...e, context: [...(e.context ?? []), note] });
-    }
-    return next(e);
+    const ended = e.text.includes("<status>killed</status>") ? [...stopped].find(([id]) => e.text.includes(`<task-id>${id}</task-id>`)) : undefined;
+    if (ended === undefined) return next(e);
+    stopped.delete(ended[0]);
+    hush = running === undefined;
+    const note = `The user stopped the helper "${ended[1]}". Do not start it or its work again unless they ask.`;
+    return next({ ...e, context: [...(e.context ?? []), note] });
   });
 
   on("turn.start", async ($, e, next) => {
@@ -114,6 +103,14 @@ export const register: Register = (on) => {
       const helper = (await $.agent.list()).find(({ id }: { id: string }) => id === e.agentId);
       await tell($, { kind: "helper", id: e.agentId, about: helper?.description ?? "" });
       return next(e);
+    }
+    const quiet = hush && waiting === 0;
+    hush = false;
+    if (quiet) {
+      hushed = e.turnId;
+      const started = await next(e);
+      await $.turn.abort({ turnId: e.turnId });
+      return started;
     }
     running = e.turnId;
     await tell($, { kind: "turn" });
@@ -164,7 +161,8 @@ export const register: Register = (on) => {
 
   on("turn.complete", async ($, e, next) => {
     const completed = await next(e);
-    if (e.agentId === undefined) {
+    if (e.turnId === hushed) hushed = undefined;
+    else if (e.agentId === undefined) {
       running = undefined;
       await tell($, { kind: "end", reason: e.reason, text: e.answer ?? "" });
     } else await tell($, { kind: "helperEnd", id: e.agentId, reason: e.reason });
