@@ -1,3 +1,6 @@
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
 import {
   experimental_toolPresentation,
   BRIDGE_JSON_RPC_ERRORS,
@@ -23,6 +26,7 @@ import { ZodError } from "zod";
 import { helper, shown, type Shown } from "./items.js";
 import { MODELS } from "./models.js";
 import { openSession, type LiveSession, type SessionMessage, type SessionPlace } from "./session.js";
+import checked from "./checked.json" with { type: "json" };
 
 type Thread = {
   place: SessionPlace;
@@ -268,6 +272,17 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     });
   }
 
+  /** Claude Code updates itself, and its plugin interface changes between versions. Said once for each version. */
+  function warnOfVersion(threadId: string, version: string) {
+    const file = path.join(dataDir, "warned-of");
+    if (checked.claudeCode.includes(version) || (existsSync(file) && readFileSync(file, "utf8") === version)) return;
+    writeFileSync(file, version);
+    emit(threadId, {
+      kind: "provider.warning", summary: `Live threads were not checked with Claude Code ${version} yet`,
+      details: "If something is missing here, such as a permission prompt, run `npm run test:live` in the folder of the plugin. It uses no subscription.",
+    });
+  }
+
   async function open(threadId: string, place: SessionPlace, resume?: string) {
     const old = threads.get(threadId);
     const thread: Thread = old ?? { place, providerThreadId: resume ?? "", sent: 0, working: false, text: null, tools: new Map(), undecided: new Map(), helpers: new Map(), mayAsk: false, spent: NOTHING, ended: [] };
@@ -284,6 +299,7 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     threads.set(threadId, thread);
     const providerThreadId = (thread.providerThreadId = thread.session.id);
     notify(BRIDGE_NOTIFICATION_METHODS.threadIdentity, { threadId, providerThreadId });
+    warnOfVersion(threadId, thread.session.version);
     return { providerThreadId };
   }
 

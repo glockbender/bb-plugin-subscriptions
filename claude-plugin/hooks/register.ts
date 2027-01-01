@@ -1,4 +1,4 @@
-import type { Register } from "claude-code";
+import type { EngineInterface, Register } from "claude-code";
 
 // Runs inside a Claude Code session and carries it to and from bb through two files:
 // bb adds lines to `in`, this module adds lines to `out`. One line is one JSON message.
@@ -16,7 +16,7 @@ const stopped = new Map<string, string>();
 let hush = false;
 let hushed: string | undefined;
 
-async function tell($: any, message: object) {
+async function tell($: EngineInterface, message: object) {
   await $.process.send({ token: out, text: `${JSON.stringify(message)}\n` });
 }
 
@@ -24,11 +24,11 @@ async function tell($: any, message: object) {
  * The engine does not let a plugin pass on the input of a call that is not allowed yet.
  * Then bb has only the id, which went out as the call began, and gets the input with the permission prompt.
  */
-async function tellCall($: any, { id, tool, json }: { id: string; tool: string; json: string }) {
+async function tellCall($: EngineInterface, { id, tool, json }: { id: string; tool: string; json: string }) {
   await tell($, { kind: "tool", id, tool, input: JSON.parse(json || "{}") }).catch(() => {});
 }
 
-async function connect($: any) {
+async function connect($: EngineInterface) {
   const env = await $.process.hookEnv();
   const folder = `${env.CLAUDE_PLUGIN_ROOT}/../threads/${env.CLAUDE_CODE_SESSION_ID}`;
   // Each order gets one `got`, so after a reload of this module the orders already carried out are not repeated.
@@ -39,10 +39,10 @@ async function connect($: any) {
   ]);
   out = (await $.process.open({ argv: ["/bin/sh", "-c", 'exec cat >> "$0"', `${folder}/out`] })).token;
   void listen($, `${folder}/in`, Number(stdout) + 1);
-  await tell($, { kind: "ready", pid: Number(env.CLAUDE_PID) });
+  await tell($, { kind: "ready", pid: Number(env.CLAUDE_PID), version: (await $.session.version()).version });
 }
 
-async function listen($: any, file: string, from: number) {
+async function listen($: EngineInterface, file: string, from: number) {
   let rest = "";
   for await (const { stream, text } of $.process.spawn({ argv: ["tail", "-n", `+${from}`, "-F", file] })) {
     if (stream !== "stdout") continue;
@@ -55,7 +55,7 @@ async function listen($: any, file: string, from: number) {
   }
 }
 
-async function obey($: any, order: any) {
+async function obey($: EngineInterface, order: any) {
   if (order.kind === "say") {
     changed = { ...(order.model && { model: order.model }), ...(order.effort && { effort: order.effort }) };
     waiting++;

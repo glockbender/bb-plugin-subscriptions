@@ -3,13 +3,14 @@ import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, 
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { experimental_buildProviderCliEnv as cliEnv } from "@get-bb/plugin-sdk/provider-bridge";
+import { claudeProgram } from "../program.js";
 import hooks from "../../claude-plugin/hooks/hooks.json" with { type: "json" };
 import manifest from "../../claude-plugin/.claude-plugin/plugin.json" with { type: "json" };
 import source from "#session-plugin" with { type: "text" };
 
 /** What the plugin inside the session says. */
 export type SessionMessage =
-  | { kind: "ready"; pid: number }
+  | { kind: "ready"; pid: number; version: string }
   | { kind: "got" }
   | { kind: "taken"; id: string }
   /** The message did not enter, for example because a hook of the person blocks it. */
@@ -42,6 +43,8 @@ export type SessionPlace = { dataDir: string; cwd: string; full: boolean; model?
 
 export type LiveSession = {
   id: string;
+  /** Of the Claude Code that runs the session. */
+  version: string;
   tell(order: SessionOrder): void;
   asked(file: string): Ask;
   answer(file: string, decision: { behavior: "allow"; updatedInput?: object } | { behavior: "deny"; message: string }): void;
@@ -86,7 +89,7 @@ function installPlugin(dataDir: string): string {
 
 const claude = (args: string[], cwd: string, env: NodeJS.ProcessEnv) =>
   new Promise<string>((resolve, reject) =>
-    execFile("claude", args, { cwd, env, timeout: START_MS }, (error, stdout, stderr) =>
+    execFile(claudeProgram(env), args, { cwd, env, timeout: START_MS }, (error, stdout, stderr) =>
       error ? reject(new Error((stderr || stdout || error.message).trim())) : resolve(stdout)));
 
 const parse = (text: string): SessionMessage[] => text.split("\n").slice(0, -1).map((line) => JSON.parse(line));
@@ -126,7 +129,8 @@ export async function openSession(
   mkdirSync(threads, { recursive: true, mode: 0o700 });
   const at = (id: string, name: string) => path.join(threads, id, name);
   const heard = (id: string) => (existsSync(at(id, "out")) ? parse(readFileSync(at(id, "out"), "utf8")) : []);
-  const pidOf = (id: string) => heard(id).flatMap((message) => (message.kind === "ready" ? [message.pid] : [])).at(-1);
+  const readyOf = (id: string) => heard(id).flatMap((message) => (message.kind === "ready" ? [message] : [])).at(-1);
+  const pidOf = (id: string) => readyOf(id)?.pid;
 
   if (resume !== undefined) {
     await end(resume);
@@ -158,7 +162,8 @@ export async function openSession(
   }, START_MS);
   if (!connected) {
     await claude(["stop", short], place.cwd, env).catch(() => {});
-    throw new Error("Claude Code started, but its session did not connect to bb");
+    const version = await claude(["--version"], place.cwd, env).catch(() => "of an unknown version");
+    throw new Error(`Claude Code ${version.trim()} started, but its session did not connect to bb`);
   }
   return attach(id!);
 
@@ -198,10 +203,15 @@ export async function openSession(
     };
     const leave = () => {
       detach();
-      spawn("claude", ["stop", id.slice(0, 8)], { cwd: place.cwd, env, detached: true, stdio: "ignore" }).on("error", () => {}).unref();
+      try {
+        spawn(claudeProgram(env), ["stop", id.slice(0, 8)], { cwd: place.cwd, env, detached: true, stdio: "ignore" }).on("error", () => {}).unref();
+      } catch {
+        // The desktop app is being updated. The next start of the thread stops the session.
+      }
     };
     return {
       id,
+      version: readyOf(id)!.version,
       tell: (order) => appendFileSync(at(id, "in"), `${JSON.stringify(order)}\n`),
       asked: (file) => JSON.parse(readFileSync(at(id, path.basename(file)), "utf8")),
       answer: (file, decision) => {

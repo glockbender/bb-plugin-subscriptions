@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { threadDeltaNotificationParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";
 import { createLiveBridge } from "../../src/live/bridge.js";
+import { claudeProgram } from "../../src/program.js";
 import { fakeAnthropic, type ApiRequest, type Reply } from "./fake-anthropic.js";
 
 type Wire = { id?: string | number; method?: string; params?: any; result?: any; error?: { code: number; message: string } };
@@ -32,14 +33,18 @@ export function door() {
   return { passed, open };
 }
 
+const found = (name: string) => (path.isAbsolute(name) ? name : execFileSync("/usr/bin/which", [name], { encoding: "utf8" }).trim());
+/** The one that a live thread takes on this machine. */
+export const program = found(claudeProgram(process.env));
+
 /** The real Claude Code in its own settings folder, answered by a stand-in for Anthropic. */
 export async function liveWorld(answer: (request: ApiRequest) => Reply, { trusted = true, env = {} as Record<string, string> } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "bb-live-")));
   const at = (name: string) => path.join(root, name);
   for (const name of ["config", "work", "data", "bin"]) mkdirSync(at(name));
   // A link that a test can take away, so that a dying bridge cannot stop its sessions.
-  const link = () => symlinkSync(execFileSync("/usr/bin/which", ["claude"], { encoding: "utf8" }).trim(), at("bin/claude"));
-  link();
+  const use = (program: string) => { rmSync(at("bin/claude"), { force: true }); symlinkSync(program, at("bin/claude")); };
+  use(program);
   writeFileSync(
     at("config/.claude.json"),
     JSON.stringify({
@@ -51,6 +56,7 @@ export async function liveWorld(answer: (request: ApiRequest) => Reply, { truste
   const api = await fakeAnthropic(answer);
   const envVars: Record<string, string> = {
     PATH: `${at("bin")}:/usr/bin:/bin`,
+    BB_CLAUDE_CODE_EXECUTABLE: at("bin/claude"),
     CLAUDE_CONFIG_DIR: at("config"),
     ANTHROPIC_BASE_URL: api.url,
     ANTHROPIC_AUTH_TOKEN: "fake",
@@ -117,11 +123,13 @@ export async function liveWorld(answer: (request: ApiRequest) => Reply, { truste
     prompt: (count = 1) => until(`permission prompt ${count}`, () => messages.filter((m) => m.method === "interaction/request")[count - 1]),
     /** bb quits and starts again: a new bridge over the same files. */
     restart: () => { bridge.close(); messages = []; taken = 0; bridge = start(); },
+    /** Another Claude Code takes the place of this one, as an update does. */
+    use,
     /** bb is killed: nobody stops the session. */
     crash: () => {
       rmSync(at("bin/claude"));
       world.restart();
-      link();
+      use(program);
       for (const id of readdirSync(at("data/threads"))) rmSync(at(`data/threads/${id}/left`), { force: true });
     },
     claude: (...args: string[]) =>

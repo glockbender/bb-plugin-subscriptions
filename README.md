@@ -85,6 +85,12 @@ Agent SDK has not been measured.
 
 The folder has to be trusted in Claude Code: run `claude` there once.
 
+## Which Claude Code and Codex run
+
+Claude threads, live or not, run the Claude Code that the Claude desktop app keeps for itself, and Codex threads
+the Codex of the ChatGPT app. So bb and the apps use one version, also when the terminal has another.
+Without the app, the program on `PATH` runs. For live threads, `BB_CLAUDE_CODE_EXECUTABLE` names another one.
+
 ## Subscriptions file
 
 The plugin reads `~/.config/mothership/subscriptions.ini` and never writes it. The
@@ -153,10 +159,21 @@ npx bb plugin install .
 
 ```sh
 npm test
-npm run test:live   # starts the real Claude Code against a stand-in for Anthropic
+npm run test:live   # starts the real Claude Code against a stand-in for Anthropic, without a subscription
 npm run typecheck
 npm run build
 ```
+
+### When Claude Code is updated
+
+A live thread depends on the plugin interface of Claude Code, which changes between versions.
+
+- CI runs the live tests with the last version in `src/live/checked.json` and with the newest one on npm,
+  also every six hours without a change here. GitHub stops such scheduled runs after 60 days without activity in the repository.
+- `npm run test:live` on your machine takes the Claude Code of the desktop app. Run it there too: settings that
+  your organization manages change how permission prompts reach the plugin, and CI has none.
+- `CLAUDE_BEFORE=/path/to/an/older/claude npm run test:live` also updates Claude Code under a running thread.
+- A thread says once when its version is not in `src/live/checked.json`. After the tests pass, add the version there.
 
 `test/parity.test.ts` compares the file reader and the folder rules with
 mothership's own code, so it runs only on the author's machine. It looks in `~/PersonalProjects/mothership`, or in

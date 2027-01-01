@@ -7,5 +7,5 @@ import { quotaFromMothership } from "./src/quota.js";
 export default function plugin(bb: BbPluginApi): void {
   const home = homedir();
   registerLiveClaude(bb);
-  setup(bb, { environ: process.env, home, readQuota: quotaFromMothership(home) });
+  setup(bb, { environ: process.env, home, applications: "/Applications", readQuota: quotaFromMothership(home) });
 }
