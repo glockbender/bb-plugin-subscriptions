@@ -33,7 +33,7 @@ type Thread = {
   sent: number;
   working: boolean;
   text: string | null;
-  tools: Map<string, Shown>;
+  tools: Map<string, Shown & { tool: string; input?: Record<string, unknown> }>;
   /** Calls that are not allowed yet, by id, with the tool's name. */
   undecided: Map<string, string>;
   /** What the helpers at work do, by id. */
@@ -96,11 +96,13 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
 
   /** A call that was refused without a prompt has no known input. */
   function openTool(threadId: string, thread: Thread, id: string, tool: string, input?: Record<string, unknown>): Shown {
+    const open = thread.tools.get(id);
+    if (open !== undefined) return open;
     thread.undecided.delete(id);
     const call: Shown = input === undefined
       ? { item: { type: "tool", tool }, presentation: experimental_toolPresentation(tool) }
       : shown(id, tool, input, thread.place.cwd);
-    thread.tools.set(id, call);
+    thread.tools.set(id, { ...call, tool, input });
     emit(threadId, { kind: "item.open", key: { providerItemId: id }, ...call });
     return call;
   }
@@ -202,10 +204,15 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
   async function ask(threadId: string, thread: Thread, file: string) {
     const session = thread.session!;
     const { tool_name: tool, tool_input: input } = session.asked(file);
-    const undecided = () => [...thread.undecided].find(([, name]) => name === tool)?.[0];
+    // Where an organization manages Claude Code, the input of a call that has to ask never comes with the call itself.
+    // Elsewhere it does, so the call is in bb before its prompt.
+    const asking = JSON.stringify(input);
+    const call = () =>
+      [...thread.tools].find(([, known]) => known.tool === tool && JSON.stringify(known.input) === asking)?.[0]
+      ?? [...thread.undecided].find(([, name]) => name === tool)?.[0];
     // The prompt and the call come from two processes, in either order.
-    for (const end = Date.now() + 1_000; undecided() === undefined && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
-    const itemId = undecided() ?? file;
+    for (const end = Date.now() + 1_000; call() === undefined && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 20));
+    const itemId = call() ?? file;
     if (tool === "AskUserQuestion") return session.answer(file, await answerTo(threadId, session, itemId, tool, input));
     const { item, presentation } = openTool(threadId, thread, itemId, tool, input);
     const subject =
