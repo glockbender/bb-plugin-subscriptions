@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { PROVIDER_BRIDGE_PROTOCOL_VERSION } from "@get-bb/plugin-sdk/provider-bridge";
 import { createLiveBridge } from "../src/live/bridge.js";
+import { registerLiveClaude } from "../src/live/provider.js";
 import { openSession, type Ask, type SessionMessage } from "../src/live/session.js";
 import checked from "../src/live/checked.json" with { type: "json" };
 
@@ -14,9 +16,10 @@ async function start(asks: Record<string, Ask> = {}, working = true) {
   const answer = vi.fn();
   let orders = 0;
   const tell = vi.fn(() => ++orders);
+  const stop = vi.fn();
   vi.mocked(openSession).mockResolvedValueOnce({
     id: "session", version: checked.claudeCode[0]!, tell, asked: file => asks[file]!, answer,
-    stop: vi.fn(), leave: vi.fn(),
+    stop, leave: vi.fn(),
   });
   const options = {
     model: "haiku", envVars: { CLAUDE_CONFIG_DIR: "/unused" }, permissionMode: "accept-edits",
@@ -31,7 +34,7 @@ async function start(asks: Record<string, Ask> = {}, working = true) {
   const hear = (event: SessionMessage) => vi.mocked(openSession).mock.calls.at(-1)![2].onMessage(event);
   if (working) hear({ kind: "turn" });
   return {
-    hear, send, answer, tell, messages, options, bridge,
+    hear, send, answer, tell, stop, messages, options, bridge,
     prompts: () => messages.filter(m => m.method === "interaction/request"),
     deltas: (kind: string) => messages.flatMap(m => m.params?.deltas ?? []).filter(d => d.kind === kind),
   };
@@ -230,6 +233,34 @@ it.each([
   send({ id: prompts()[0].id, result: { decision: "allow_once" } });
   await new Promise(resolve => setImmediate(resolve));
   expect(answer.mock.calls).toEqual([["first", expect.objectContaining({ behavior: "deny" })]]);
+});
+
+it("reopens a thread whose session did not stop when it was archived", async () => {
+  const { send, hear, messages, options, stop } = await start();
+  hear({ kind: "end", reason: "answer" });
+  stop.mockRejectedValueOnce(new Error("does not stop"));
+  send({ id: 3, method: "thread/archive", params: { threadId: "one", providerThreadId: "session" } });
+  await vi.waitFor(() => expect(messages.find(m => m.id === 3)?.error?.message).toBe("does not stop"));
+  const tell = vi.fn(() => 1);
+  vi.mocked(openSession).mockResolvedValueOnce({
+    id: "session", version: checked.claudeCode[0]!, tell, asked: vi.fn(), answer: vi.fn(), stop: vi.fn(), leave: vi.fn(),
+  });
+  send({ id: 4, method: "turn/start", params: {
+    threadId: "one", providerThreadId: "session", input: [{ type: "text", text: "again", mentions: [] }],
+    clientRequestId: "creq_zzzzzzzzzc", options,
+  } });
+  await vi.waitFor(() => expect(messages.find(m => m.id === 4)).toMatchObject({ result: {} }));
+  expect(vi.mocked(openSession).mock.calls.at(-1)![1]).toBe("session");
+  expect(tell).toHaveBeenCalledWith(expect.objectContaining({ kind: "say", text: "again" }));
+});
+
+it("tells bb in both places that it takes an archive, or bb would not send it", async () => {
+  const register = vi.fn();
+  registerLiveClaude({ providers: { register } } as never);
+  expect(register.mock.calls[0]![0].capabilities.supportsThreadArchive).toBe(true);
+  const { send, messages } = await start();
+  send({ id: 3, method: "initialize", params: { protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION, client: { name: "bb", version: "0" } } });
+  await vi.waitFor(() => expect(messages.find(m => m.id === 3)).toMatchObject({ result: { capabilities: { threadArchive: true } } }));
 });
 
 it("asks about the input a hook of the person put in place of the original", async () => {
