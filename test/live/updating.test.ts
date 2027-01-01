@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, constants, cpSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, cpSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import checked from "../../src/live/checked.json" with { type: "json" };
@@ -20,8 +20,16 @@ function updateApp(program: string) {
   const build = path.join(versions, versionOf(program), "0a1b");
   const real = realpathSync(program);
   const bundle = /^.*\.app(?=\/Contents\/MacOS\/claude$)/.exec(real)?.[0];
-  const to = path.join(build, bundle === undefined ? "claude.app/Contents/MacOS/claude" : "claude.app");
-  cpSync(bundle ?? real, to, { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE });
+  const copy = { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE };
+  const to = path.join(build, "claude.app");
+  if (bundle !== undefined) cpSync(bundle, to, copy);
+  else {
+    // The one from npm is a single file, which macOS does not run as the main program of an app.
+    cpSync(real, path.join(to, "Contents/Resources/claude"), copy);
+    const main = path.join(to, "Contents/MacOS/claude");
+    mkdirSync(path.dirname(main), { recursive: true });
+    writeFileSync(main, '#!/bin/sh\nexec "${0%/MacOS/claude}/Resources/claude" "$@"\n', { mode: 0o755 });
+  }
   writeFileSync(path.join(build, ".verified"), "");
 }
 const inApp = { app: true };

@@ -60,7 +60,8 @@ const INHERITED = [
   "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_SSE_PORT", "CLAUDE_PID",
 ];
 
-const START_MS = 20_000;
+// A busy computer, or the first start after an update of Claude Code, takes its time. bb waits two minutes.
+const START_MS = 40_000;
 const POLL_MS = 30;
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

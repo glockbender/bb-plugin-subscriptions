@@ -19,6 +19,6 @@ export default defineConfig({
     include: ["test/**/*.test.{ts,tsx}"],
     // These start the real Claude Code, so they run on their own: `npm run test:live`.
     exclude: process.env.LIVE ? ["test/*.test.{ts,tsx}"] : [live],
-    ...(process.env.LIVE ? { testTimeout: process.env.CI ? 90_000 : 45_000, hookTimeout: 30_000, maxWorkers: process.env.CI ? 2 : 4 } : {}),
+    ...(process.env.LIVE ? { testTimeout: 90_000, hookTimeout: 30_000, maxWorkers: process.env.CI ? 2 : 4 } : {}),
   },
 });
