@@ -39,7 +39,8 @@ const SUBSCRIPTION_KEYS = [
 const POLICY_KEYS = [
   "may_change", "quota_threshold", "quota_stop", "when_low", "keep_events",
 ];
-// Sections of the same file that say how `mothership` runs its own workers.
+// Only mothership launches workers. We check these section names but ignore
+// their contents, including references to missing worker bundles.
 const OTHER_KINDS = ["rule", "worker", "worker-defaults", "worker-skills"];
 
 export function settingsFile(environ: NodeJS.ProcessEnv, home: string): string {

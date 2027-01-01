@@ -31,6 +31,8 @@ export const stateSchema = z.object({
   /** A copy of the history can go on with another subscription. Claude only. */
   movable: z.boolean(),
   warning: z.array(z.string()),
+  /** Informational only. No consent is requested or stored. */
+  loginWarning: z.string().optional(),
   /** The warning belongs to a turn that was refused, not to a message that waits. */
   refused: z.boolean(),
   /** Why the last turn was given no sign-in; the client itself only says "not logged in". */

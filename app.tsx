@@ -261,6 +261,8 @@ function WarningBanner({ target }: { target: Target }) {
   if (text === "") {
     return state?.refusal ? (
       <p role="alert" className="px-3 py-2 text-sm text-destructive">Not started: {state.refusal}</p>
+    ) : state?.loginWarning ? (
+      <p role="alert" className="px-3 py-2 text-sm text-destructive">{state.loginWarning}</p>
     ) : null;
   }
   return (
