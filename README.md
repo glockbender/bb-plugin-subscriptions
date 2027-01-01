@@ -59,7 +59,7 @@ another account is not tested.
 ## Claude in a live session
 
 The plugin adds an agent of its own, "Claude (live session)". bb's own Claude Code
-agent stays as it is and runs Claude through the Agent SDK. This one starts an
+agent stays beside it and runs Claude through the Agent SDK. This one starts an
 ordinary background session, `claude --bg`, and talks to it through a small Claude
 Code plugin inside it ([claude-plugin](claude-plugin)).
 
@@ -70,11 +70,13 @@ Code plugin inside it ([claude-plugin](claude-plugin)).
 - Each helper stands in bb's list of background agents above the message box and can be
   stopped there. That costs no request: Claude learns of it with your next message.
   One that is at work when bb quits goes on when the thread is opened again.
-- Permission prompts and questions appear in bb. With full access Claude Code runs
+- Permission prompts and questions appear in bb. Claude Code itself decides what needs one:
+  it edits files and runs some harmless commands without asking. With full access Claude Code runs
   in its `bypassPermissions` mode, which you have to have accepted once in Claude
   Code. Deny rules hold in every mode.
 - When bb quits, the session is stopped. The next message continues it with the same
-  history.
+  history. After a crash of bb the session works on unseen until you open the thread; then
+  it is stopped with its commands and helpers, and the thread goes on from its history.
 - It uses the subscription chosen for the thread and does not start without one.
 
 Not there yet: images, moving to another subscription, changing the access of a
@@ -89,7 +91,9 @@ The folder has to be trusted in Claude Code: run `claude` there once.
 
 Claude threads, live or not, run the Claude Code that the Claude desktop app keeps for itself, and Codex threads
 the Codex of the ChatGPT app. So bb and the apps use one version, also when the terminal has another.
-Without the app, the program on `PATH` runs. For live threads, `BB_CLAUDE_CODE_EXECUTABLE` names another one.
+A live thread runs a copy of it, kept in the plugin's data folder as long as something runs from it: the app deletes its
+old version at each update, and the background sessions of Claude Code may end when their program is deleted.
+Without the app, the program on `PATH` runs; an update that replaces that file can have the same effect. For live threads, `BB_CLAUDE_CODE_EXECUTABLE` names another one.
 
 ## Subscriptions file
 

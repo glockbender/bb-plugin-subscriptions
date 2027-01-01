@@ -1,10 +1,10 @@
 import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { threadDeltaNotificationParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";
 import { createLiveBridge } from "../../src/live/bridge.js";
-import { claudeProgram } from "../../src/program.js";
+import { desktopClaude } from "../../src/program.js";
 import { fakeAnthropic, type ApiRequest, type Reply } from "./fake-anthropic.js";
 
 type Wire = { id?: string | number; method?: string; params?: any; result?: any; error?: { code: number; message: string } };
@@ -35,13 +35,13 @@ export function door() {
 
 const found = (name: string) => (path.isAbsolute(name) ? name : execFileSync("/usr/bin/which", [name], { encoding: "utf8" }).trim());
 /** The one that a live thread takes on this machine. */
-export const program = found(claudeProgram(process.env));
+export const program = found(process.env.BB_CLAUDE_CODE_EXECUTABLE || desktopClaude(homedir()) || "claude");
 
 /** The real Claude Code in its own settings folder, answered by a stand-in for Anthropic. */
-export async function liveWorld(answer: (request: ApiRequest) => Reply, { trusted = true, env = {} as Record<string, string> } = {}) {
+export async function liveWorld(answer: (request: ApiRequest) => Reply, { trusted = true, app = false, env = {} as Record<string, string> } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "bb-live-")));
   const at = (name: string) => path.join(root, name);
-  for (const name of ["config", "work", "data", "bin"]) mkdirSync(at(name));
+  for (const name of ["config", "work", "data", "bin", "home"]) mkdirSync(at(name));
   // A link that a test can take away, so that a dying bridge cannot stop its sessions.
   const use = (program: string) => { rmSync(at("bin/claude"), { force: true }); symlinkSync(program, at("bin/claude")); };
   use(program);
@@ -61,6 +61,8 @@ export async function liveWorld(answer: (request: ApiRequest) => Reply, { truste
     ANTHROPIC_BASE_URL: api.url,
     ANTHROPIC_AUTH_TOKEN: "fake",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    // Then the test lays out the desktop app in a home folder of its own.
+    ...(app && { HOME: at("home"), BB_CLAUDE_CODE_EXECUTABLE: "" }),
     ...env,
   };
   let messages: Wire[] = [];

@@ -87,9 +87,9 @@ function installPlugin(dataDir: string): string {
   return root;
 }
 
-const claude = (args: string[], cwd: string, env: NodeJS.ProcessEnv) =>
+const run = (program: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) =>
   new Promise<string>((resolve, reject) =>
-    execFile(claudeProgram(env), args, { cwd, env, timeout: START_MS }, (error, stdout, stderr) =>
+    execFile(program, args, { cwd, env, timeout: START_MS }, (error, stdout, stderr) =>
       error ? reject(new Error((stderr || stdout || error.message).trim())) : resolve(stdout)));
 
 const parse = (text: string): SessionMessage[] => text.split("\n").slice(0, -1).map((line) => JSON.parse(line));
@@ -125,6 +125,8 @@ export async function openSession(
   const plugin = installPlugin(place.dataDir);
   const env = { ...cliEnv(place.envVars) };
   for (const name of INHERITED) delete env[name];
+  // Looked up for each call, since the desktop app may be updated while the thread is open.
+  const claude = async (...args: string[]) => run(claudeProgram(env, place.dataDir), args, place.cwd, env);
   const threads = path.join(place.dataDir, "threads");
   mkdirSync(threads, { recursive: true, mode: 0o700 });
   const at = (id: string, name: string) => path.join(threads, id, name);
@@ -137,7 +139,7 @@ export async function openSession(
     if (existsSync(at(resume, ""))) for (const name of readdirSync(at(resume, ""))) rmSync(at(resume, name), { force: true });
   }
   const said = await claude(
-    resume === undefined
+    ...(resume === undefined
       ? [
         "--bg", "--plugin-dir", plugin, "--permission-mode", place.full ? "bypassPermissions" : "acceptEdits",
         ...(place.model ? ["--model", place.model] : []),
@@ -145,14 +147,12 @@ export async function openSession(
         ...(place.forbidden?.length ? [`--disallowedTools=${place.forbidden.join(",")}`] : []),
         ...(place.instructions ? ["--append-system-prompt", place.instructions] : []),
       ]
-      : ["--bg", "--resume", resume],
-    place.cwd,
-    env,
+      : ["--bg", "--resume", resume]),
   );
   const short = /backgrounded\W+([0-9a-f]{8})\b/.exec(said)?.[1];
   if (short === undefined) throw new Error(`Claude Code did not say which session it started: ${said.trim()}`);
   if (resume !== undefined && !resume.startsWith(short)) {
-    await claude(["stop", short], place.cwd, env).catch(() => {});
+    await claude("stop", short).catch(() => {});
     throw new Error("Claude Code opened a copy instead of the thread's session");
   }
   let id: string | undefined;
@@ -161,15 +161,15 @@ export async function openSession(
     return id !== undefined && pidOf(id) !== undefined;
   }, START_MS);
   if (!connected) {
-    await claude(["stop", short], place.cwd, env).catch(() => {});
-    const version = await claude(["--version"], place.cwd, env).catch(() => "of an unknown version");
+    await claude("stop", short).catch(() => {});
+    const version = await claude("--version").catch(() => "of an unknown version");
     throw new Error(`Claude Code ${version.trim()} started, but its session did not connect to bb`);
   }
   return attach(id!);
 
   async function end(id: string): Promise<void> {
     // Also when the process is dead: Claude Code restarts a session that was not stopped, and `--resume` then makes a copy.
-    await claude(["stop", id.slice(0, 8)], place.cwd, env).catch(() => {});
+    await claude("stop", id.slice(0, 8)).catch(() => {});
     if (!(await until(() => !isClaude(pidOf(id)), 10_000))) throw new Error("The earlier Claude Code session does not stop");
   }
 
@@ -204,7 +204,7 @@ export async function openSession(
     const leave = () => {
       detach();
       try {
-        spawn(claudeProgram(env), ["stop", id.slice(0, 8)], { cwd: place.cwd, env, detached: true, stdio: "ignore" }).on("error", () => {}).unref();
+        spawn(claudeProgram(env, place.dataDir), ["stop", id.slice(0, 8)], { cwd: place.cwd, env, detached: true, stdio: "ignore" }).on("error", () => {}).unref();
       } catch {
         // The desktop app is being updated. The next start of the thread stops the session.
       }
