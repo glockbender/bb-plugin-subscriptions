@@ -61,6 +61,31 @@ describe("stopping", () => {
     expect(world.text().at(-1)).toBe("It ended");
   });
 
+  it("stops one helper from bb's list of background tasks, and Claude learns of it with the next message", async () => {
+    world = await liveWorld((request): Reply => {
+      if (request.text.includes("HELP ME")) return request.results.length === 0 ? waiting("touch ended; echo finished") : { text: ["Helped"] };
+      if (request.text.includes("go on")) return { text: ["Going on"] };
+      if (request.results.length === 0) return { tool: "Agent", input: { description: "Help", prompt: "HELP ME", subagent_type: "general-purpose" } };
+      return { text: ["Meanwhile"] };
+    });
+    const thread = await world.start();
+    await world.say(thread, "delegate it");
+    await started(world);
+    await world.boundary();
+    const tasks = () => world.deltas().flatMap((delta) => ("item" in delta && delta.item?.type === "backgroundTask" ? [delta.item] : []));
+    expect(tasks()).toMatchObject([{ description: "Help", taskType: "local_agent", taskStatus: "running", stoppable: true }]);
+    await world.request("thread/backgroundTask/stop", { threadId: "one", providerThreadId: thread, familyId: tasks()[0]!.familyId });
+    await until("the end of the helper", () => tasks()[1]);
+    expect(tasks()[1]).toMatchObject({ status: "interrupted", taskStatus: "stopped" });
+    const before = world.api.requests.length;
+    go(world);
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    expect(world.api.requests.length, "stopping a helper costs no request").toBe(before);
+    await world.say(thread, "go on");
+    await world.boundary(2);
+    expect(sentences(world.api.requests.at(-1)!)).toContain(JSON.stringify('The user stopped the helper "Help"').slice(1, -1));
+  });
+
   it("says nothing of an interruption when nothing works", async () => {
     world = await liveWorld(() => ({ text: ["Hello"] }));
     const thread = await world.start();

@@ -21,6 +21,9 @@ export type SessionMessage =
   | { kind: "usage"; usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } }
   /** Comes from Claude Code's StopFailure hook, before or after the `end` it explains. */
   | { kind: "failure"; about: { error?: string; error_details?: string; last_assistant_message?: string } }
+  /** A helper (subagent) began or ended a turn of its own. */
+  | { kind: "helper"; id: string; about: string }
+  | { kind: "helperEnd"; id: string; reason: string }
   | { kind: "ask"; file: string }
   | { kind: "end"; reason: "answer" | "aborted" | "refusal" | "error"; text?: string };
 
@@ -31,6 +34,7 @@ export type Ask = { tool_name: string; tool_input: Record<string, unknown> };
 export type SessionOrder =
   | { kind: "say"; id: string; text: string; wait: boolean; model?: string; effort?: string }
   | { kind: "stop" }
+  | { kind: "stopHelper"; id: string; about: string }
   | { kind: "ping" };
 
 export type SessionPlace = { dataDir: string; cwd: string; full: boolean; model?: string; effort?: string; instructions?: string; envVars?: Record<string, string> };

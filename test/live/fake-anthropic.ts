@@ -14,7 +14,7 @@ export type ApiRequest = {
 };
 export type Reply =
   | { text: string[]; hold?: Promise<unknown> }
-  | { tool: string; input: unknown }
+  | { tool: string; input: unknown; hold?: Promise<unknown> }
   | { status: number; message: string };
 
 const textOf = (content: unknown): string =>
@@ -91,6 +91,7 @@ async function stream(res: ServerResponse, model: string, reply: Exclude<Reply, 
     }
   }
   send("content_block_stop", { index: 0 });
+  if ("tool" in reply) await reply.hold;
   send("message_delta", { delta: { stop_reason: "tool" in reply ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } });
   send("message_stop", {});
   res.end();

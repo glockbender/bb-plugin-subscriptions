@@ -65,8 +65,10 @@ Code plugin inside it ([claude-plugin](claude-plugin)).
 
 - The answer comes as it is written; commands are shown with their results.
 - A message sent while Claude works joins the turn after the command under way.
-- Stopping ends the turn. Commands and helpers that Claude started go on, and
-  Claude answers by itself when they end.
+- Stopping ends the turn. Commands and helpers (subagents) that Claude started go on,
+  and Claude answers by itself when they end. A helper goes on using up the limit.
+- Each helper stands in bb's list of background agents above the message box and can be
+  stopped there. That costs no request: Claude learns of it with your next message.
 - Permission prompts and questions appear in bb. With full access Claude Code runs
   in its `bypassPermissions` mode, which you have to have accepted once in Claude
   Code. Deny rules hold in every mode.

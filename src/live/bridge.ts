@@ -11,6 +11,7 @@ import {
   createBridgeLineHandler,
   initializeParamsSchema,
   modelListParamsSchema,
+  threadBackgroundTaskStopParamsSchema,
   threadResumeParamsSchema,
   threadStartParamsSchema,
   threadStopParamsSchema,
@@ -19,7 +20,7 @@ import {
   type ThreadDelta,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { ZodError } from "zod";
-import { shown, type Shown } from "./items.js";
+import { helper, shown, type Shown } from "./items.js";
 import { MODELS } from "./models.js";
 import { openSession, type LiveSession, type SessionMessage, type SessionPlace } from "./session.js";
 
@@ -35,6 +36,8 @@ type Thread = {
   tools: Map<string, Shown>;
   /** Calls that are not allowed yet, by id, with the tool's name. */
   undecided: Map<string, string>;
+  /** What the helpers at work do, by id. */
+  helpers: Map<string, string>;
   /** Whether bb may put a permission prompt to the person. */
   mayAsk: boolean;
   spent: Tokens;
@@ -125,6 +128,17 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
     for (const ended of thread.ended.splice(0)) ended();
   }
 
+  function endHelper(threadId: string, thread: Thread, id: string, as: "completed" | "failed" | "stopped") {
+    const about = thread.helpers.get(id);
+    if (about === undefined) return;
+    thread.helpers.delete(id);
+    emit(threadId, { kind: "item.close", key: { providerItemId: `helper:${id}` }, ...helper(id, about, as) });
+  }
+
+  function endHelpers(threadId: string, thread: Thread) {
+    for (const id of [...thread.helpers.keys()]) endHelper(threadId, thread, id, "stopped");
+  }
+
   function failTurn(threadId: string, thread: Thread) {
     thread.fail = (reason) => {
       clearTimeout(timer);
@@ -152,10 +166,20 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       case "tool":
         closeText(threadId, thread);
         if (message.input === undefined) return void thread.undecided.set(message.id, message.tool);
-        return void openTool(threadId, thread, message.id, message.tool, message.input);
+        // The id comes first. A call that is no longer undecided is in bb already, by its permission prompt or its end.
+        if (thread.undecided.has(message.id)) openTool(threadId, thread, message.id, message.tool, message.input);
+        return;
       case "toolEnd":
         if (thread.undecided.has(message.id)) openTool(threadId, thread, message.id, thread.undecided.get(message.id)!);
         return closeTool(threadId, thread, message.id, message.failed ? "failed" : "completed", message.text);
+      case "helper": {
+        if (thread.helpers.has(message.id)) return;
+        thread.helpers.set(message.id, message.about);
+        const { item, presentation } = helper(message.id, message.about, "running");
+        return emit(threadId, { kind: "item.open", key: { providerItemId: `helper:${message.id}` }, item, presentation });
+      }
+      case "helperEnd":
+        return endHelper(threadId, thread, message.id, message.reason === "answer" ? "completed" : message.reason === "aborted" ? "stopped" : "failed");
       case "ask":
         return void ask(threadId, thread, message.file);
       case "end":
@@ -234,11 +258,12 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
 
   async function open(threadId: string, place: SessionPlace, resume?: string) {
     const old = threads.get(threadId);
-    const thread: Thread = old ?? { place, providerThreadId: resume ?? "", sent: 0, working: false, text: null, tools: new Map(), undecided: new Map(), mayAsk: false, spent: NOTHING, ended: [] };
+    const thread: Thread = old ?? { place, providerThreadId: resume ?? "", sent: 0, working: false, text: null, tools: new Map(), undecided: new Map(), helpers: new Map(), mayAsk: false, spent: NOTHING, ended: [] };
     thread.session = await openSession(place, resume, {
       onMessage: (message) => hear(threadId, thread, message),
       onExit: () => {
         thread.session = undefined;
+        endHelpers(threadId, thread);
         if (!thread.working && thread.sent === 0) return;
         thread.sent = 0;
         endTurn(threadId, thread, "failed", "The Claude Code session stopped. The next message starts it again.");
@@ -337,8 +362,16 @@ export function createLiveBridge({ dataDir, write }: { dataDir: string; write: (
       if (intent === "interrupt") await interrupt(threadOf(threadId));
       else {
         threads.delete(threadId);
+        endHelpers(threadId, thread);
         await thread.session.stop();
       }
+      return {};
+    },
+    [BRIDGE_REQUEST_METHODS.threadBackgroundTaskStop]: (raw) => {
+      const { threadId, familyId } = threadBackgroundTaskStopParamsSchema.parse(raw);
+      const { session, helpers } = threadOf(threadId);
+      const about = helpers.get(familyId);
+      if (about !== undefined) session.tell({ kind: "stopHelper", id: familyId, about });
       return {};
     },
   };
