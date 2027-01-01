@@ -100,7 +100,17 @@ npx bb plugin install .
 - When the very first message of a thread is refused after "Send now", later ones
   fail with "No conversation found". Clear the thread's context
   (`bb thread clear <id>`): there is no history to lose.
-- When the plugin is disabled or fails to load, bb uses the default sign-in.
+- When the plugin is disabled or fails to load, bb uses the default sign-in, and
+  no folder rule is checked. To make bb refuse instead, give it a folder that
+  cannot exist; the plugin's own answer wins over it:
+
+  ```sh
+  printf /dev/null/refused | bb machine env set CLAUDE_CONFIG_DIR
+  printf /dev/null/refused | bb machine env set CODEX_HOME
+  ```
+
+  `claude` and `codex` started by hand in a bb terminal then have no sign-in
+  either, unless you set the variable there.
 - If another plugin sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, bb keeps the value
   of the plugin it loaded first.
 - "Send now" on a held message counts as "Continue anyway". So does an edit, a
