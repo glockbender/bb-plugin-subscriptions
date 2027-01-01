@@ -46,7 +46,7 @@ it("a message that a hook of the person blocks is reported, and the thread goes 
   await started(world);
   await world.steer(thread, "forbidden");
   go(world);
-  await until("the warning", () => world.kinds("provider.warning")[0]);
+  await until("the warning", () => world.kinds("provider.warning").find(({ summary }) => summary === "The message was not sent"));
   expect(await world.boundary(3)).toMatchObject({ status: "completed" });
 });
 

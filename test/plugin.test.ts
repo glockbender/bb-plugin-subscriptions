@@ -96,6 +96,7 @@ beforeEach(() => {
   setup(host.bb, {
     environ: {},
     home: world.root,
+    applications: world.at("Applications"),
     readQuota: async (name) => (quota[name] ? [quota[name]] : []),
   });
 });
@@ -243,6 +244,23 @@ describe("choosing", () => {
     expect(await environment(null, "elsewhere")).toEqual({});
     writeSettings("broken");
     expect(await environment(null)).toEqual({});
+  });
+
+  it("runs the program of the desktop app", async () => {
+    const put = (file: string) => {
+      mkdirSync(path.dirname(world.at(file)), { recursive: true });
+      writeFileSync(world.at(file), "", { mode: 0o755 });
+      return world.at(file);
+    };
+    const folder = "Library/Application Support/Claude/claude-code/2.1.358/0a1b";
+    put(`${folder}/.verified`);
+    const claude = put(`${folder}/claude.app/Contents/MacOS/claude`);
+    const codex = put("Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex");
+    expect(await environment(null)).toMatchObject({ BB_CLAUDE_CODE_EXECUTABLE: claude });
+    expect(await environment(null, "here", "codex")).toMatchObject({
+      BB_CODEX_BRIDGE_APP_SERVER_COMMAND: codex, BB_CODEX_BRIDGE_APP_SERVER_ARGS: '["app-server"]',
+    });
+    expect(await environment(null, "elsewhere")).toEqual({});
   });
 
   it("leaves other providers alone", async () => {

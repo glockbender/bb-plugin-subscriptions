@@ -4,16 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Claude Code is updated several times a week, without a change here.
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   check:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -32,8 +37,35 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      # The live tests drive the real Claude Code against a stand-in for Anthropic; no account is used.
-      # Its plugin interface changes between versions, so this is the one they were last checked with.
-      - run: npm install -g @anthropic-ai/claude-code@2.1.354
+
+  # The live tests drive the real Claude Code against a stand-in for Anthropic; no account is used.
+  # `checked` shows what a change here breaks, `latest` what an update of Claude Code breaks.
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        claude: ${{ fromJSON(github.event_name == 'schedule' && '["latest"]' || '["checked", "latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Install Claude Code, and an older one to update from
+        env:
+          WANTED: ${{ matrix.claude }}
+        run: |
+          checked() { node -p "require('./src/live/checked.json').claudeCode.at($1)"; }
+          [ "$WANTED" = latest ] || WANTED=$(checked -1)
+          npm install -g "@anthropic-ai/claude-code@$WANTED"
+          npm install --prefix "$RUNNER_TEMP/before" "@anthropic-ai/claude-code@$(checked 0)"
+          echo "CLAUDE_BEFORE=$RUNNER_TEMP/before/node_modules/.bin/claude" >> "$GITHUB_ENV"
+          claude --version
       - run: claude plugin validate claude-plugin
       - run: npm run test:live

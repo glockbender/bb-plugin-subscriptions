@@ -2,6 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   BookError, folderOf, loadBook, settingsFile, type Client, type Subscription,
 } from "./book.js";
+import { CLAUDE_PROGRAM, desktopClaude, desktopCodex } from "./program.js";
 import { CHANGED, clientOf, LIVE_CLAUDE, rpcContract, type State } from "./contract.js";
 import { folderRefusal, hasFolderRules } from "./folders.js";
 import { copyHistory, HistoryError } from "./history.js";
@@ -29,6 +30,8 @@ type ThreadRecord = {
 export type Dependencies = {
   environ: NodeJS.ProcessEnv;
   home: string;
+  /** Where the desktop apps are. */
+  applications: string;
   readQuota: ReadQuota;
 };
 
@@ -68,7 +71,7 @@ const PROFILE_VARIABLE = { claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME" } as
 /** An edit prepares its turn this long at most; normally the end of the turn comes first. */
 const STARTING_MILLISECONDS = 60_000;
 
-export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencies): void {
+export function setup(bb: BbPluginApi, { environ, home, applications, readQuota }: Dependencies): void {
   const kv = bb.storage.kv;
   const quotas = cachedQuota(readQuota, (message) => bb.log.warn(message));
   const settings = bb.settings.define({
@@ -475,6 +478,21 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     return [];
   }
 
+  /** bb would take the program of the terminal, which is updated apart from the desktop app. */
+  function desktopProgram(providerId: string) {
+    const reason = "bb runs the same program as the desktop app";
+    const named = (name: string, value: string) => ({ name, value, reason, recordValue: true });
+    try {
+      const program = providerId === "claude-code" ? desktopClaude(home) : providerId === "codex" ? desktopCodex(applications) : undefined;
+      if (program === undefined) return [];
+      if (providerId === "claude-code") return [named(CLAUDE_PROGRAM, program)];
+      return [named("BB_CODEX_BRIDGE_APP_SERVER_COMMAND", program), named("BB_CODEX_BRIDGE_APP_SERVER_ARGS", '["app-server"]')];
+    } catch (error) {
+      describe(error);
+      return [];
+    }
+  }
+
   async function environmentFor(
     client: Client,
     ctx: { threadId: string | null; hostId: string },
@@ -532,7 +550,11 @@ export function setup(bb: BbPluginApi, { environ, home, readQuota }: Dependencie
     [LIVE_CLAUDE, "claude"],
     ["codex", "codex"],
   ] as const) {
-    bb.providers.experimental_contributeEnv(providerId, (ctx) => environmentFor(client, ctx));
+    bb.providers.experimental_contributeEnv(providerId, async (ctx) => {
+      const environment = await environmentFor(client, ctx);
+      // Empty: the thread is on another machine, or bb may not ask.
+      return environment.length === 0 ? [] : [...environment, ...desktopProgram(providerId)];
+    });
   }
 
   async function threadFacts(threadId: string | null, projectId: string | null) {
