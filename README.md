@@ -129,6 +129,7 @@ settings of the plugin.
 
 The plugin checks when a message is sent. It does not stop a commit message or a recording that you ask for after you
 turned such a service on, and it knows nothing about what other plugins send.
+"Send now" on a waiting message skips bb's check: Claude and Codex then get no sign-in, but another agent runs.
 
 ## Sign-ins and billing
 
