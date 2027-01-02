@@ -20,7 +20,7 @@ async function render(region: "actions" | "banners", state: State, threadId: str
     calls.push([method, input]);
     return result;
   };
-  const slot = renderSlot(app.composerCustomizations[0]![region]![0] as never, {} as never, {
+  const slot = renderSlot(app.composerCustomizations[0]![region]!.find(({ id }) => id !== "outside") as never, {} as never, {
     rpc: {
       state: () => state,
       choose: answer("choose", { ok: true }),
@@ -99,4 +99,43 @@ it("does not say that a refused message is waiting", async () => {
 it("says why a turn was given no sign-in", async () => {
   const { slot } = await render("banners", { ...STATE, refusal: "the file is broken." });
   await slot.findByText(/Not started: the file is broken/);
+});
+
+async function renderOutside(answers: { open: string[] }[], closing?: () => { open: string[] }) {
+  const app = await loadPluginApp(() => import("../app"));
+  let closed = 0;
+  const slot = renderSlot(app.composerCustomizations[0]!.banners!.find(({ id }) => id === "outside") as never, {} as never, {
+    rpc: {
+      outside: () => answers.length > 1 ? answers.shift() : answers[0],
+      closeOutside: () => (closed++, closing?.() ?? { open: [] }),
+    },
+    context: { projectId: "p", threadId: null },
+    composer: { selection: { providerId: "an-agent-without-subscriptions" } as never },
+  } as never);
+  return { slot, closed: () => closed };
+}
+
+it("names what can read along, for every agent, and turns it off on request", async () => {
+  const { slot, closed } = await renderOutside([{ open: ["the plugin bb-ai is on", "chat titles may use any service"] }]);
+  await slot.findByText(/bb-ai is on/);
+  slot.getByText(/chat titles may use any service/);
+  expect(closed()).toBe(0);
+  fireEvent.click(slot.getByText("Turn them off"));
+  await waitFor(() => expect(slot.queryByRole("alert")).toBeNull());
+  expect(closed()).toBe(1);
+});
+
+it("shows nothing while nothing can read along", async () => {
+  const { slot } = await renderOutside([{ open: [] }]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(slot.queryByRole("alert")).toBeNull();
+});
+
+it("keeps the warning and says why when turning it off fails", async () => {
+  const { slot } = await renderOutside([{ open: ["the plugin connect is on"] }], () => {
+    throw new Error("bb did not answer");
+  });
+  fireEvent.click(await slot.findByText("Turn them off"));
+  await slot.findByText(/bb did not answer/);
+  slot.getByText(/connect is on/);
 });

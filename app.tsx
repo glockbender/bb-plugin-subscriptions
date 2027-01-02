@@ -274,11 +274,57 @@ function WarningBanner({ target }: { target: Target }) {
   );
 }
 
+/** Stands above every composer, also for agents without a subscription: bb's own services read those chats too. */
+function OutsideBanner() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [open, setOpen] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [closing, setClosing] = useState(false);
+  const latest = useRef(0);
+  const ask = useCallback(async (method: "outside" | "closeOutside") => {
+    const call = ++latest.current;
+    try {
+      const answer = await rpc.call(method, {});
+      if (call !== latest.current) return;
+      setOpen(answer.open);
+      setError(null);
+    } catch (failure) {
+      if (call === latest.current) setError(failure instanceof Error ? failure.message : String(failure));
+    }
+  }, [rpc]);
+  useEffect(() => {
+    void ask("outside");
+  }, [ask]);
+  useRealtime(CHANGED, () => void ask("outside"));
+  if (open.length === 0 && error === null) return null;
+  const turnOff = async () => {
+    setClosing(true);
+    await ask("closeOutside");
+    setClosing(false);
+  };
+  return (
+    <div role="alert" className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+      <span>
+        {open.length > 0 && `Messages are not sent: text of your chats could leave your subscriptions. In bb, ${open.join("; ")}.`}
+        {error !== null && <span className="block text-destructive">{error}</span>}
+      </span>
+      {open.length > 0 && (
+        <Button variant="outline" size="sm" disabled={closing} onClick={() => void turnOff()}>
+          {closing ? "Turning off…" : "Turn them off"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 export default definePluginApp((app) => {
   app.composer.customize({
     id: "subscriptions",
     scopes: ["thread", "new-thread"],
     actions: [{ id: "picker", component: perTarget(SubscriptionPicker) }],
-    banners: [{ id: "warning", component: perTarget(WarningBanner) }],
+    banners: [
+      { id: "outside", component: OutsideBanner },
+      { id: "warning", component: perTarget(WarningBanner) },
+    ],
   });
 });

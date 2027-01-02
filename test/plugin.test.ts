@@ -63,7 +63,11 @@ beforeEach(() => {
   host = createFakePluginHost({
     pluginId: "subscriptions",
     sdk: {
-      system: { config: async () => ({ primaryHostId: "here" }) as never },
+      system: {
+        config: async () => ({ primaryHostId: "here" }) as never,
+        aiServices: async () => ({ selections: {}, services: [] }) as never,
+      },
+      plugins: { list: async () => ({ plugins: [] }) as never },
       threads: {
         get: async ({ threadId }: { threadId: string }) => threads.get(threadId)! as never,
         events: {
