@@ -40,7 +40,12 @@ export const stateSchema = z.object({
 });
 export type State = z.infer<typeof stateSchema>;
 
+/** What can pass text of a chat to someone other than the chosen subscription, in words. */
+const outsideSchema = z.object({ open: z.array(z.string()) });
+
 export const rpcContract = defineRpcContract({
+  outside: { input: z.object({}).strict(), output: outsideSchema },
+  closeOutside: { input: z.object({}).strict(), output: outsideSchema },
   state: {
     // `details` asks for quotas and folder rules, which run other programs.
     input: z.object({ ...target, details: z.boolean() }).strict(),

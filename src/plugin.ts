@@ -7,6 +7,7 @@ import { CHANGED, clientOf, LIVE_CLAUDE, rpcContract, type State } from "./contr
 import { folderRefusal, hasFolderRules } from "./folders.js";
 import { copyHistory, HistoryError } from "./history.js";
 import { codexLogin } from "./login.js";
+import { closeOutside, openOutside } from "./outside.js";
 import { absence, resolved, sameFolder } from "./paths.js";
 import { cachedQuota, type ReadQuota } from "./quota.js";
 
@@ -98,7 +99,40 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
       experimental_optionLabels: { hard: "Refuse", soft: "Warn, and let me continue" },
       default: "soft",
     },
+    outsideServices: {
+      type: "select",
+      label: "Services outside your subscriptions",
+      description:
+        "What happens while bb's cloud, remote access, account pool, or a service for titles, commit messages or voice can receive text of your chats.",
+      options: ["refuse", "allow"],
+      experimental_optionLabels: { refuse: "Refuse every message", allow: "Allow them" },
+      default: "refuse",
+    },
+    localServices: {
+      type: "string",
+      label: "Services on this computer",
+      description: "IDs of plugins whose titles, commit messages or voice input stay on this computer, separated by commas.",
+      default: "",
+    },
   });
+
+  /** What can read along now. Null when the person allows it. */
+  async function outside() {
+    const { outsideServices, localServices } = await settings.get();
+    if (outsideServices === "allow") return null;
+    const local = localServices.split(",").map((id) => id.trim());
+    return { local, ...(await openOutside(bb.sdk, local)) };
+  }
+
+  async function requireNothingOutside() {
+    const texts = (await outside())?.texts ?? [];
+    if (texts.length === 0) return;
+    bb.realtime.publish(CHANGED, { threadId: null });
+    throw new Refusal(
+      `Text of this chat could leave your subscriptions: ${texts.join("; ")}. ` +
+      "Turn this off above the message box, or allow it in the settings of the Subscriptions plugin.",
+    );
+  }
 
   async function isHard(kind: Kind): Promise<boolean> {
     const { folderLimit, quotaLimit } = await settings.get();
@@ -384,8 +418,9 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
 
   bb.experimental_hooks.on("message.dispatch", async (ctx) => {
     const client = clientOf(ctx.thread.providerId);
-    if (client === null) return { action: "proceed" };
     try {
+      await requireNothingOutside();
+      if (client === null) return { action: "proceed" };
       const all = await book(client);
       const record = await recordFor(ctx.thread, client, all);
       const subscription = await subscriptionOf(record, client, all);
@@ -537,6 +572,7 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
     let reason: string;
     let moved = false;
     try {
+      await requireNothingOutside();
       const { subscription, moved: agreed } = await admitInTime(client, { ...ctx, threadId: ctx.threadId });
       // Empty is the default folder. Naming ~/.claude is another sign-in for Claude Code.
       folder = subscription.profile;
@@ -682,6 +718,17 @@ export function setup(bb: BbPluginApi, { environ, home, applications, readQuota 
   }
 
   bb.rpc.register(rpcContract, {
+    async outside() {
+      return { open: (await outside())?.texts ?? [] };
+    },
+
+    async closeOutside() {
+      const found = await outside();
+      if (found !== null) await closeOutside(bb.sdk, found.local);
+      bb.realtime.publish(CHANGED, { threadId: null });
+      return { open: (await outside())?.texts ?? [] };
+    },
+
     async state({ threadId, projectId, providerId, details }): Promise<State> {
       const state: State = {
         fatal: null, subscriptions: [], chosen: null, locked: false, movable: false, warning: [], refused: false, refusal: null,

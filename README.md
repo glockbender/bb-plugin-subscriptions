@@ -21,6 +21,8 @@ guarantee how either client bills a request.
 - Two settings, each "Refuse" or "Warn, and let me continue":
   - **Folder rules** (default: refuse) — `allow`, `deny` and `deny_remote`.
   - **Low quota** (default: warn) — less is left than `quota_stop`.
+- No message is sent, by any agent, while text of a chat could leave the chosen
+  subscription [through bb itself](#services-outside-your-subscriptions).
 - A warning holds the message and opens a dialog. "Continue anyway" counts until
   the end of that thread. A child thread takes over the answer about quota, but
   not the one about folders.
@@ -109,6 +111,24 @@ the Codex of the ChatGPT app. So bb and the apps use one version, also when the 
 A live thread runs a copy of it, kept in the plugin's data folder as long as something runs from it: the app deletes its
 old version at each update, and the background sessions of Claude Code may end when their program is deleted.
 Without the app, the program on `PATH` runs; an update that replaces that file can have the same effect. For live threads, `BB_CLAUDE_CODE_EXECUTABLE` names another one.
+
+## Services outside your subscriptions
+
+bb writes chat titles and commit messages and turns speech into text with "AI services". On "Automatic", its
+default, it takes any service it finds: bb's own cloud once you sign in, or its own use of the default ChatGPT sign-in,
+whatever subscription the thread runs on. The first message of a new chat goes there.
+
+So the plugin refuses every message, for every agent, while
+
+- one of bb's plugins `bb-ai`, `bb-account`, `connect` or `account-pool` is on, or
+- titles, commit messages or voice input are set to anything but "Off" or a plugin you listed under "Services on this computer".
+
+A row above the message box names what is open, and one button turns it all off. bb asks the plugin before it creates
+the chat, so a refused first message reaches no service. To use these services anyway, choose "Allow them" in the
+settings of the plugin.
+
+The plugin checks when a message is sent. It does not stop a commit message or a recording that you ask for after you
+turned such a service on, and it knows nothing about what other plugins send.
 
 ## Sign-ins and billing
 
